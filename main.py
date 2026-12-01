@@ -4636,6 +4636,8 @@ async def main(body: dict):
                 current = search_jobs.get(job_key)
                 if current and current.get("job_id") == job.get("job_id"):
                     if current.get("status") == "pending":
+                        if current.get("kind") == "live_chat":
+                            return make_response(body, "", tts="sil <[100]>")
                         notice = pending_job_notice(current)
                         job = dict(current)
                     else:
