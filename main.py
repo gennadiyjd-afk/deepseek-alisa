@@ -4649,20 +4649,20 @@ async def main(body: dict):
     if retrieval_command:
         return make_response(body, "Я слушаю. Чем могу помочь?")
 
-# Режим «Живой разговор» имеет отдельную историю и отдельное состояние Redis.
-if is_live_chat_end_command(user_text):
-    return end_live_chat(body, job_key)
+    # Режим «Живой разговор» имеет отдельную историю и отдельное состояние Redis.
+    if is_live_chat_end_command(user_text):
+        return end_live_chat(body, job_key)
 
-live_state = load_live_chat_state(job_key)
+    live_state = load_live_chat_state(job_key)
 
-if is_live_chat_start_command(user_text):
-    logger.info("Live chat start command received")
-    return await handle_live_chat_request(
-        body,
-        job_key,
-        user_text,
-        start=True,
-    )
+    if is_live_chat_start_command(user_text):
+        logger.info("Live chat start command received")
+        return await handle_live_chat_request(
+            body,
+            job_key,
+            user_text,
+            start=True,
+        )
 
 if live_state and live_state.get("active") and user_text:
     # Служебные команды паузы/продолжения уже обработаны выше.
