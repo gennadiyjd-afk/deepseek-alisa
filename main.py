@@ -11,6 +11,7 @@ from html.parser import HTMLParser
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs
 import hmac
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -72,7 +73,12 @@ SAVED_ANSWERS_AUTH_READY = len(SAVED_ANSWERS_ACCESS_TOKEN) >= 12
 SAVED_ANSWERS_COOKIE = "deepseek_saved_access"
 REDIS_STATE_LOCK = threading.Lock()
 REDIS_AVAILABLE = bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
-
+# Отдельное постоянное состояние режима «Живой разговор».
+# Оно намеренно не входит в REDIS_STATE_KEY и не очищается при session.new.
+LIVE_CHAT_REDIS_PREFIX = "deepseek-alisa:live-chat:v1:"
+LIVE_CHAT_HISTORY_LIMIT = 24  # 12 пар user/assistant
+LIVE_CHAT_MEMORY = {}  # fallback, если Redis временно не настроен
+LIVE_CHAT_LOCK = threading.RLock()
 
 # Необязательный мост к личной Яндекс Станции.
 # Для запуска навыка используется Quasar text_action, а не phrase_action.
@@ -532,7 +538,340 @@ form{display:inline}.delete-button{margin-left:12px;background:#8b2525}
 <button class="clear-button" type="submit">Очистить весь архив</button></form>
 <form method="post" action="/saved/logout"><button type="submit">Выйти</button></form></header>""" + body + "</body></html>"
 
+def normalize_live_chat_command(text):
+    command = normalize_command(str(text or ""))
+    command = " ".join(re.sub(r"[^a-zа-я0-9 ]+", " ", command).split())
+    return command
 
+
+def is_live_chat_start_command(text):
+    command = normalize_live_chat_command(text)
+    return command in {
+        "давай поговорим",
+        "алиса давай поговорим",
+        "начнем разговор",
+        "начни разговор",
+    }
+
+
+def is_live_chat_end_command(text):
+    command = normalize_live_chat_command(text)
+    return command in {
+        "закончим разговор",
+        "алиса закончим разговор",
+        "завершим разговор",
+        "закончи разговор",
+        "алиса закончи разговор",
+    }
+
+
+def live_chat_redis_key(job_key):
+    digest = hashlib.sha256(str(job_key).encode("utf-8")).hexdigest()
+    return LIVE_CHAT_REDIS_PREFIX + digest
+
+
+def load_live_chat_state(job_key):
+    """Загружает отдельную историю живого разговора, не затрагивая обычные задачи."""
+    key = str(job_key)
+    with LIVE_CHAT_LOCK:
+        if not REDIS_AVAILABLE:
+            state = LIVE_CHAT_MEMORY.get(key)
+            return dict(state) if isinstance(state, dict) else None
+        try:
+            raw = redis_command(["GET", live_chat_redis_key(key)])
+            if not raw:
+                return None
+            state = json.loads(raw)
+            if not isinstance(state, dict):
+                return None
+            if not isinstance(state.get("messages"), list):
+                state["messages"] = []
+            return state
+        except Exception as exc:
+            logger.warning("Live-chat Redis load failed: %s", exc)
+            state = LIVE_CHAT_MEMORY.get(key)
+            return dict(state) if isinstance(state, dict) else None
+
+
+def save_live_chat_state(job_key, state):
+    key = str(job_key)
+    safe_state = dict(state)
+    safe_state["messages"] = [
+        {"role": item.get("role"), "content": str(item.get("content") or "")[:4000]}
+        for item in safe_state.get("messages", [])
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant")
+    ][-LIVE_CHAT_HISTORY_LIMIT:]
+    safe_state["updated_at"] = int(time.time())
+    with LIVE_CHAT_LOCK:
+        LIVE_CHAT_MEMORY[key] = safe_state
+        if not REDIS_AVAILABLE:
+            return True
+        try:
+            redis_command([
+                "SET",
+                live_chat_redis_key(key),
+                json.dumps(safe_state, ensure_ascii=False, separators=(",", ":")),
+            ])
+            return True
+        except Exception as exc:
+            logger.warning("Live-chat Redis save failed: %s", exc)
+            return False
+
+
+def delete_live_chat_state(job_key):
+    key = str(job_key)
+    with LIVE_CHAT_LOCK:
+        LIVE_CHAT_MEMORY.pop(key, None)
+        if not REDIS_AVAILABLE:
+            return True
+        try:
+            redis_command(["DEL", live_chat_redis_key(key)])
+            return True
+        except Exception as exc:
+            logger.warning("Live-chat Redis delete failed: %s", exc)
+            return False
+
+
+def build_live_chat_messages(user_text, history, starting=False):
+    """Собирает отдельный контекст живого разговора без повторных приветствий."""
+    messages = build_chat_messages(user_text, [])
+    messages[0]["content"] += (
+        " РЕЖИМ ЖИВОГО РАЗГОВОРА: веди естественную непрерывную беседу. "
+        "Не приветствуй и не представляйся заново. Учитывай все предыдущие реплики. "
+        "Отвечай живо и по существу, обычно кратко, можешь задавать уместные встречные вопросы. "
+        "Не упоминай технические команды, Redis, режим или устройство навыка. "
+        "Если это начало разговора без конкретной темы, предложи естественный повод для беседы "
+        "и задай один ненавязчивый открытый вопрос."
+    )
+    # build_chat_messages добавил текущую реплику последней; сначала вставляем старую историю.
+    current = messages.pop()
+    for item in history[-LIVE_CHAT_HISTORY_LIMIT:]:
+        if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
+            messages.append({
+                "role": item["role"],
+                "content": str(item.get("content") or "")[:4000],
+            })
+    messages.append(current)
+    return messages
+
+
+def live_chat_in_background(
+    job_key, job_id, request_id, generation, user_text, previous_messages
+):
+    """Получает ответ и записывает ход только пока тот же разговор остаётся активным."""
+    try:
+        messages = build_live_chat_messages(
+            user_text,
+            previous_messages,
+            starting=not previous_messages,
+        )
+        answer = ask_ai(messages, timeout=60, max_tokens=1200).strip()
+        if not answer:
+            raise RuntimeError("Empty live-chat answer")
+
+        with LIVE_CHAT_LOCK:
+            state = load_live_chat_state(job_key) or {}
+            if (
+                not state.get("active")
+                or int(state.get("generation", -1)) != int(generation)
+                or state.get("active_request_id") != request_id
+            ):
+                logger.info("Discarded outdated live-chat result")
+                return {"status": "discarded", "answer": ""}
+
+            messages_history = list(state.get("messages") or [])
+            messages_history.extend([
+                {"role": "user", "content": user_text[:4000]},
+                {"role": "assistant", "content": answer[:4000]},
+            ])
+            state["messages"] = messages_history[-LIVE_CHAT_HISTORY_LIMIT:]
+            state["active_request_id"] = None
+            state["pending_user_text"] = ""
+            save_live_chat_state(job_key, state)
+
+        result = {"status": "ready", "answer": answer}
+
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if (
+                current
+                and current.get("job_id") == job_id
+                and current.get("kind") == "live_chat"
+            ):
+                current.update(result)
+                prepare_job_parts(current, answer)
+                persist_job_maps()
+                should_deliver = bool(current.get("auto_delivery"))
+            else:
+                should_deliver = False
+
+        if should_deliver:
+            auto_deliver_ready_job(job_key, job_id)
+
+        return result
+
+    except Exception:
+        logger.exception("Live-chat background request failed")
+
+        with LIVE_CHAT_LOCK:
+            state = load_live_chat_state(job_key) or {}
+            if state.get("active_request_id") == request_id:
+                state["active_request_id"] = None
+                state["pending_user_text"] = ""
+                save_live_chat_state(job_key, state)
+
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if current and current.get("job_id") == job_id:
+                current.update({"status": "error", "answer": ""})
+                persist_job_maps()
+
+        return {"status": "error", "answer": ""}
+
+
+async def handle_live_chat_request(body, job_key, user_text, start=False):
+    """Обрабатывает одну реплику живого разговора через отдельное Redis-состояние."""
+    state = load_live_chat_state(job_key) or {}
+
+    if start or not state.get("active"):
+        state = {
+            "active": True,
+            "generation": int(state.get("generation", 0)) + 1,
+            "messages": [],
+            "active_request_id": None,
+            "pending_user_text": "",
+        }
+        if start:
+            user_text = (
+                "Давай начнём разговор. Предложи естественный повод для беседы "
+                "и задай мне один открытый вопрос."
+            )
+
+    request_id = uuid.uuid4().hex
+    generation = int(state.get("generation", 1))
+    previous_messages = list(state.get("messages") or [])
+
+    state["active"] = True
+    state["active_request_id"] = request_id
+    state["pending_user_text"] = user_text[:4000]
+    save_live_chat_state(job_key, state)
+
+    job_id = uuid.uuid4().hex
+    live_job = {
+        "job_id": job_id,
+        "kind": "live_chat",
+        "status": "pending",
+        "answer": "",
+        "parts": [],
+        "part_index": 0,
+        "current_part_index": 0,
+        "resume_part_index": 0,
+        "user_text": user_text,
+        "history": [],
+        "auto_delivery": False,
+        "auto_reading": True,
+        "auto_wait_started_at": time.time(),
+        "auto_wait_last_sent_at": 0,
+        "auto_reading_paused": False,
+        "auto_next_generation": 0,
+        "auto_next_thread_started": False,
+        "last_part_playing": False,
+        "pending_notice_sent": True,
+    }
+
+    with jobs_lock:
+        search_jobs[job_key] = live_job
+        persist_job_maps()
+
+    future = executor.submit(
+        live_chat_in_background,
+        job_key,
+        job_id,
+        request_id,
+        generation,
+        user_text,
+        previous_messages,
+    )
+
+    wait_timeout = 3.35
+
+    try:
+        wrapped = asyncio.shield(asyncio.wrap_future(future))
+        result = await asyncio.wait_for(wrapped, timeout=wait_timeout)
+
+        if result.get("status") == "ready":
+            with jobs_lock:
+                current = search_jobs.get(job_key)
+                if not current or current.get("job_id") != job_id:
+                    return make_response(body, result.get("answer") or "Хорошо")
+
+                current_job = dict(current)
+                parts = current_job.get("parts") or []
+
+                if len(parts) > 1:
+                    return deliver_job_part(body, job_key, current_job)
+
+                search_jobs.pop(job_key, None)
+                persist_job_maps()
+
+            return make_response(body, result.get("answer", ""))
+
+        return make_response(
+            body,
+            "Не удалось получить ответ. Попробуй ещё раз.",
+        )
+
+    except asyncio.TimeoutError:
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if current and current.get("job_id") == job_id:
+                current["auto_delivery"] = True
+                current["auto_wait_started_at"] = time.time()
+                current["auto_wait_last_sent_at"] = 0
+                persist_job_maps()
+
+        monitor_delayed_job(job_key, job_id)
+        return make_response(body, "Хорошо")
+
+    except Exception:
+        logger.exception("Live-chat request handler failed")
+        return make_response(
+            body,
+            "Не удалось получить ответ. Попробуй ещё раз.",
+        )
+
+
+def end_live_chat(body, job_key):
+    """Завершает только живой разговор, не очищая обычные задачи и архив ответов."""
+    state = load_live_chat_state(job_key) or {}
+    state["active"] = False
+    state["generation"] = int(state.get("generation", 0)) + 1
+    state["active_request_id"] = None
+    state["pending_user_text"] = ""
+
+    delete_live_chat_state(job_key)
+
+    with jobs_lock:
+        current = search_jobs.get(job_key)
+        if current and current.get("kind") == "live_chat":
+            search_jobs.pop(job_key, None)
+
+        saved = interrupted_list(job_key)
+        saved = [item for item in saved if item.get("kind") != "live_chat"]
+
+        if saved:
+            interrupted_jobs[job_key] = saved
+        else:
+            interrupted_jobs.pop(job_key, None)
+
+        persist_job_maps()
+
+    stop_tts_bridge_for_interruption()
+
+    return make_response(
+        body,
+        "Хорошо, закончили. Возвращаемся к обычному режиму.",
+    )
 def persist_job_maps():
     """Persists current job state; memory remains a fallback if Redis is unavailable."""
     if not REDIS_AVAILABLE:
@@ -541,13 +880,25 @@ def persist_job_maps():
         # Keep the state lock through the write so an older snapshot cannot
         # overtake a newer one when multiple webhook/background threads save.
         with jobs_lock:
+            
             snapshot = {
-                "search_jobs": search_jobs,
-                "interrupted_jobs": interrupted_jobs,
+                # Временные задания живого разговора не смешиваются с обычными.
+                "search_jobs": {
+                    k: v for k, v in search_jobs.items()
+                    if v.get("kind") != "live_chat"
+                },
+                "interrupted_jobs": {
+                    k: [
+                        item for item in (v if isinstance(v, list) else [v])
+                        if item.get("kind") != "live_chat"
+                    ]
+                    for k, v in interrupted_jobs.items()
+                },
                 "latest_answers": latest_answers,
                 "completed_answers": completed_answers,
                 "saved_at": int(time.time()),
             }
+            
             serialized = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
             with REDIS_STATE_LOCK:
                 redis_command(["SET", REDIS_STATE_KEY, serialized, "EX", 604800])
@@ -2595,7 +2946,7 @@ def save_job_result(session_id, job_id, result):
         current = search_jobs.get(session_id)
         if current and current.get("job_id") == job_id:
             current.update(result)
-            if result.get("status") == "ready":
+            if result.get("status") == "ready" and current.get("kind") != "live_chat":
                 # Фиксируем последний готовый ответ отдельно от активной очереди.
                 # Это позволяет повторить его после завершения/прерывания озвучивания.
                 answer_text = str(result.get("answer") or "").strip()
@@ -4298,6 +4649,30 @@ async def main(body: dict):
     if retrieval_command:
         return make_response(body, "Я слушаю. Чем могу помочь?")
 
+# Режим «Живой разговор» имеет отдельную историю и отдельное состояние Redis.
+if is_live_chat_end_command(user_text):
+    return end_live_chat(body, job_key)
+
+live_state = load_live_chat_state(job_key)
+
+if is_live_chat_start_command(user_text):
+    logger.info("Live chat start command received")
+    return await handle_live_chat_request(
+        body,
+        job_key,
+        user_text,
+        start=True,
+    )
+
+if live_state and live_state.get("active") and user_text:
+    # Служебные команды паузы/продолжения уже обработаны выше.
+    logger.info("Live chat utterance routed to persistent conversation")
+    return await handle_live_chat_request(
+        body,
+        job_key,
+        user_text,
+        start=False,
+    )
     # Благодарности и приветственные вопросы обрабатываем мгновенно,
     # не запуская фоновую задачу и не обращаясь к нейросети.
     social_reply = get_social_reply(user_text)
