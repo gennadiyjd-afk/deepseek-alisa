@@ -811,7 +811,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_reading": True,
         
         "auto_wait_started_at": time.time(),
-        "auto_wait_initial_delay": 2,
+        "auto_wait_initial_delay": 1,
         "auto_wait_command_cooldown": 1,
         "auto_delivery_retry_interval": 1,
         "auto_wait_last_sent_at": 0,      
@@ -1784,6 +1784,8 @@ def deliver_job_part(body, job_key, job):
         timing_parts = current.get("timing_parts") or []
         index = int(current.get("part_index", 0))
         if index >= len(parts):
+            if current.get("kind") == "live_chat":
+                return make_response(body, "", tts="sil <[100]>")
             search_jobs.pop(job_key, None)
             persist_job_maps()
             return make_response(body, "На этом всё.")
@@ -4643,7 +4645,7 @@ async def main(body: dict):
                     notice = "Хорошо"
 
             if notice is not None:
-                return pending_job_response(body, job)
+                return make_response(body, notice)
             # Задача успела завершиться между проверками — ниже выдадим результат.
         else:
             # Короткая реплика может оказаться оговоркой. Сохраняем задачу,
@@ -4757,7 +4759,7 @@ async def main(body: dict):
                 "auto_reading": True,
                 
                 "auto_wait_started_at": time.time(),
-                "auto_wait_initial_delay": 2,
+                "auto_wait_initial_delay": 1,
                 "auto_wait_last_sent_at": 0,
                 
                 
