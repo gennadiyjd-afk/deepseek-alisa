@@ -793,7 +793,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         previous_messages,
     )
 
-    wait_timeout = 0.3
+    wait_timeout = 3.35
 
     try:
         wrapped = asyncio.shield(asyncio.wrap_future(future))
@@ -4132,7 +4132,7 @@ def search_and_answer(session_id, job_id, user_text, history):
         return result
 
 
-def make_response(body, answer, history=None, end_session=False):
+def make_response(body, answer, history=None, end_session=False, tts=None):
     response_data = {
         "version": body["version"],
         "session": body["session"],
@@ -4141,6 +4141,9 @@ def make_response(body, answer, history=None, end_session=False):
             "text": limit_text(answer),
         },
     }
+
+    if tts is not None:
+        response_data["response"]["tts"] = tts
 
     if history is not None:
         response_data["session_state"] = {"history": history[-4:]}
@@ -4812,7 +4815,7 @@ async def main(body: dict):
             "Chat is still running after %.2f seconds; returning control to Alice",
             wait_timeout,
         )
-        return make_response(body, "Хорошо")
+        return make_response(body, "", tts="sil <[100]>")
 
     except Exception:
         logger.exception("Chat request failed")
