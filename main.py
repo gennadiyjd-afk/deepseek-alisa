@@ -793,7 +793,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         previous_messages,
     )
 
-    wait_timeout = 3.30
+    wait_timeout = 0.3
 
     try:
         wrapped = asyncio.shield(asyncio.wrap_future(future))
