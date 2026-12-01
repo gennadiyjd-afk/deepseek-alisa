@@ -210,9 +210,16 @@ def send_bridge_wait_command(job_key, job_id):
 
 
 def monitor_delayed_job(job_key, job_id):
-    """Через 7 секунд запускает проверку навыка и повторяет её, пока задача активна."""
+    """Запускает проверку навыка после индивидуальной задержки задачи."""
     def run():
-        time.sleep(AUTO_WAIT_INITIAL_DELAY)
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if not current or current.get("job_id") != job_id:
+                return
+            initial_delay = float(
+                current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
+            )
+        time.sleep(max(0, initial_delay))        
         while True:
             with jobs_lock:
                 current = search_jobs.get(job_key)
@@ -256,13 +263,19 @@ def auto_deliver_ready_job(job_key, job_id):
         persist_job_maps()
 
     def run():
-        # Не отправляем команду раньше чем через 7 секунд после начального ответа.
+        
+        # Используем индивидуальную задержку задачи.
         with jobs_lock:
             current = search_jobs.get(job_key)
             if not current or current.get("job_id") != job_id:
                 return
             started_at = float(current.get("auto_wait_started_at", time.time()) or time.time())
-        first_command_at = started_at + AUTO_WAIT_INITIAL_DELAY
+            initial_delay = float(
+                current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
+            )
+        first_command_at = started_at + initial_delay
+        
+        
         time.sleep(max(0, first_command_at - time.time()))
 
         # Если в это время уже была отправлена команда ожидания, ждём окончания
@@ -638,7 +651,10 @@ def build_live_chat_messages(user_text, history, starting=False):
     messages[0]["content"] += (
         " РЕЖИМ ЖИВОГО РАЗГОВОРА: веди естественную непрерывную беседу. "
         "Не приветствуй и не представляйся заново. Учитывай все предыдущие реплики. "
-        "Отвечай живо и по существу, обычно кратко, можешь задавать уместные встречные вопросы. "
+        "Отвечай живо и по существу, обычно в 2–4 предложениях. "
+        "Каждая реплика должна быть не длиннее 350 символов, включая пробелы. "
+        "Не развивай длинные рассуждения, не составляй списки и не разбивай ответ на части. "
+        "Если тема требует подробностей, дай короткую основную мысль и дождись уточняющего вопроса. "
         "Не упоминай технические команды, Redis, режим или устройство навыка. "
         "Если это начало разговора без конкретной темы, предложи естественный повод для беседы "
         "и задай один ненавязчивый открытый вопрос."
@@ -654,7 +670,23 @@ def build_live_chat_messages(user_text, history, starting=False):
     messages.append(current)
     return messages
 
+def limit_live_chat_answer(text, max_chars=350):
+    """Ограничивает реплику живого разговора одним коротким блоком."""
+    text = str(text or "").strip()
+    if len(text) <= max_chars:
+        return text
 
+    shortened = text[:max_chars]
+    sentence_end = max(
+        shortened.rfind("."),
+        shortened.rfind("!"),
+        shortened.rfind("?"),
+        shortened.rfind("…"),
+    )
+    if sentence_end >= int(max_chars * 0.55):
+        return shortened[:sentence_end + 1].rstrip()
+
+    return shortened.rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
 def live_chat_in_background(
     job_key, job_id, request_id, generation, user_text, previous_messages
 ):
@@ -665,7 +697,8 @@ def live_chat_in_background(
             previous_messages,
             starting=not previous_messages,
         )
-        answer = ask_ai(messages, timeout=60, max_tokens=1200).strip()
+        answer = ask_ai(messages, timeout=60, max_tokens=300).strip()
+        answer = limit_live_chat_answer(answer, max_chars=350)
         if not answer:
             raise RuntimeError("Empty live-chat answer")
 
@@ -1569,13 +1602,21 @@ def prepare_job_parts(job, answer):
     """Делит оригинал для озвучивания; нормализованные копии нужны только для расчёта времени."""
     original_answer = str(answer or "").strip()
     user_text = job.get("user_text", "")
+    is_live_chat = job.get("kind") == "live_chat"
     normalized_request = normalize_command(user_text)
-    telegram_news_request = is_telegram_channel_request(user_text)
-    news_list_request = telegram_news_request or (
-        any(marker in normalized_request for marker in ("новост", "публикац", "стат", "материал"))
-        and any(marker in normalized_request for marker in ("перечисли", "список", "заголовок", "краткое содержание", "по каждой"))
+
+    telegram_news_request = (
+        not is_live_chat and is_telegram_channel_request(user_text)
     )
-    should_split = (
+
+    news_list_request = not is_live_chat and (
+        telegram_news_request or (
+            any(marker in normalized_request for marker in ("новост", "публикац", "стат", "материал"))
+            and any(marker in normalized_request for marker in ("перечисли", "список", "заголовок", "краткое содержание", "по каждой"))
+        )
+    )
+
+    should_split = not is_live_chat and (
         news_list_request
         or is_complex_question(user_text)
         or len(original_answer) > 380
@@ -1583,6 +1624,8 @@ def prepare_job_parts(job, answer):
 
     headline_part_indexes = set()
     parts = [original_answer]
+    
+    
     if news_list_request:
         # Служебные метки используются только для разбора ответа.
         # Для Telegram заголовки полностью исключаются из озвучивания.
@@ -4697,8 +4740,12 @@ async def main(body: dict):
                 "pending_notice_sent": True,
                 "auto_delivery": True,
                 "auto_reading": True,
+                
                 "auto_wait_started_at": time.time(),
+                "auto_wait_initial_delay": 2,
                 "auto_wait_last_sent_at": 0,
+                
+                
                 "answer": "",
                 "parts": [],
                 "part_index": 0,
