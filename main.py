@@ -222,6 +222,10 @@ def monitor_delayed_job(job_key, job_id):
             initial_delay = float(
                 current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
             )
+            repeat_interval = float(
+                current.get("auto_wait_repeat_interval", AUTO_WAIT_REPEAT_INTERVAL)
+            )
+            
         time.sleep(max(0, initial_delay))        
         while True:
             with jobs_lock:
@@ -243,7 +247,7 @@ def monitor_delayed_job(job_key, job_id):
                 return
 
             send_bridge_wait_command(job_key, job_id)
-            time.sleep(AUTO_WAIT_REPEAT_INTERVAL)
+            time.sleep(repeat_interval)
 
     threading.Thread(
         target=run,
@@ -662,8 +666,7 @@ def build_live_chat_messages(user_text, history, starting=False):
         "Не развивай длинные рассуждения, не составляй списки и не разбивай ответ на части. "
         "Если тема требует подробностей, дай короткую основную мысль и дождись уточняющего вопроса. "
         "Не упоминай технические команды, Redis, режим или устройство навыка. "
-        "Если это начало разговора без конкретной темы, предложи естественный повод для беседы "
-        "и задай один ненавязчивый открытый вопрос."
+        "Не предлагай самостоятельно новые темы и не возвращайся к темам из прошлых дней, если пользователь сам их не поднял."
     )
     # build_chat_messages добавил текущую реплику последней; сначала вставляем старую историю.
     current = messages.pop()
@@ -772,7 +775,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
     """Обрабатывает одну реплику живого разговора через отдельное Redis-состояние."""
     state = load_live_chat_state(job_key) or {}
 
-    if start or not state.get("active"):
+    if start:
         state = {
             "active": True,
             "generation": int(state.get("generation", 0)) + 1,
@@ -780,11 +783,17 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
             "active_request_id": None,
             "pending_user_text": "",
         }
-        if start:
-            user_text = (
-                "Давай начнём разговор. Предложи естественный повод для беседы "
-                "и задай мне один открытый вопрос."
-            )
+        save_live_chat_state(job_key, state)
+        return make_response(body, "Конечно! О чём сегодня поговорим?")
+
+    if not state.get("active"):
+        state = {
+            "active": True,
+            "generation": int(state.get("generation", 0)) + 1,
+            "messages": [],
+            "active_request_id": None,
+            "pending_user_text": "",
+        }
 
     request_id = uuid.uuid4().hex
     generation = int(state.get("generation", 1))
@@ -812,6 +821,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         
         "auto_wait_started_at": time.time(),
         "auto_wait_initial_delay": 1,
+        "auto_wait_repeat_interval": 2,
         "auto_wait_command_cooldown": 1,
         "auto_delivery_retry_interval": 1,
         "auto_wait_last_sent_at": 0,      
@@ -4411,6 +4421,7 @@ async def main(body: dict):
             latest_answers.pop(job_key, None)
             completed_answers.pop(job_key, None)
             persist_job_maps()
+        delete_live_chat_state(job_key)
         stop_tts_bridge_on_skill_exit()
         return make_response(
             body,
