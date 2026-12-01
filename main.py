@@ -1737,10 +1737,14 @@ def deliver_job_part(body, job_key, job):
         # До запроса следующего фрагмента возвращаемся к началу текущего.
         current["resume_part_index"] = index
         is_last = index == len(parts) - 1
-        # Одинаково завершаем последнюю часть длинного ответа и короткий ответ.
-        if is_last and not answer.rstrip().endswith("Чем я ещё могу помочь?"):
+        # Заключительная фраза нужна в обычном режиме,
+        # но не в режиме «Живой разговор».
+        if (
+            is_last
+            and current.get("kind") != "live_chat"
+            and not answer.rstrip().endswith("Чем я ещё могу помочь?")
+        ):
             answer = answer.rstrip() + " Чем я ещё могу помочь?"
-
         # Для промежуточного фрагмента берём заранее подготовленную
         # нормализованную копию. Для последнего учитываем и заключительную фразу.
         if is_last:
@@ -4651,7 +4655,7 @@ async def main(body: dict):
 
     # Режим «Живой разговор» имеет отдельную историю и отдельное состояние Redis.
     if is_live_chat_end_command(user_text):
-        return end_live_chatl(body, job_key)
+        return end_live_chat(body, job_key)
 
     live_state = load_live_chat_state(job_key)
 
