@@ -4651,7 +4651,7 @@ async def main(body: dict):
 
     # Режим «Живой разговор» имеет отдельную историю и отдельное состояние Redis.
     if is_live_chat_end_command(user_text):
-        return end_live_chat(body, job_key)
+        return end_live_chatl(body, job_key)
 
     live_state = load_live_chat_state(job_key)
 
@@ -4664,21 +4664,21 @@ async def main(body: dict):
             start=True,
         )
 
-if live_state and live_state.get("active") and user_text:
-    # Служебные команды паузы/продолжения уже обработаны выше.
-    logger.info("Live chat utterance routed to persistent conversation")
-    return await handle_live_chat_request(
-        body,
-        job_key,
-        user_text,
-        start=False,
-    )
+    if live_state and live_state.get("active") and user_text:
+        # Служебные команды паузы/продолжения уже обработаны выше.
+        logger.info("Live chat utterance routed to persistent conversation")
+        return await handle_live_chat_request(
+            body,
+            job_key,
+            user_text,
+            start=False,
+        )
+
     # Благодарности и приветственные вопросы обрабатываем мгновенно,
     # не запуская фоновую задачу и не обращаясь к нейросети.
     social_reply = get_social_reply(user_text)
     if social_reply:
         return make_response(body, social_reply)
-
     # Интернет-поиск выполняется в фоне. Результат забирается командой «Алиса, я жду» / «Я жду».
     if needs_search(user_text):
         job_id = uuid.uuid4().hex
