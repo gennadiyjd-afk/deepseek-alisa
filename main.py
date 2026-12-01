@@ -182,7 +182,10 @@ def send_bridge_wait_command(job_key, job_id):
             return False
 
         last_sent = float(current.get("auto_wait_last_sent_at", 0) or 0)
-        if now - last_sent < AUTO_WAIT_COMMAND_COOLDOWN:
+        cooldown = float(
+            current.get("auto_wait_command_cooldown", AUTO_WAIT_COMMAND_COOLDOWN)
+        )
+        if now - last_sent < cooldown:
             return False
 
         current["auto_wait_last_sent_at"] = now
@@ -273,6 +276,9 @@ def auto_deliver_ready_job(job_key, job_id):
             initial_delay = float(
                 current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
             )
+            retry_interval = float(
+                current.get("auto_delivery_retry_interval", 5)
+            )
         first_command_at = started_at + initial_delay
         
         
@@ -293,7 +299,7 @@ def auto_deliver_ready_job(job_key, job_id):
                     return
             if send_bridge_wait_command(job_key, job_id):
                 return
-            time.sleep(5)
+            time.sleep(max(0.2, retry_interval))
 
     threading.Thread(
         target=run,
@@ -803,8 +809,12 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "history": [],
         "auto_delivery": False,
         "auto_reading": True,
+        
         "auto_wait_started_at": time.time(),
-        "auto_wait_last_sent_at": 0,
+        "auto_wait_initial_delay": 2,
+        "auto_wait_command_cooldown": 1,
+        "auto_delivery_retry_interval": 1,
+        "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
         "auto_next_thread_started": False,
