@@ -831,7 +831,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
                 persist_job_maps()
 
         monitor_delayed_job(job_key, job_id)
-        return make_response(body, "Хорошо")
+        return make_response(body, "", tts="sil <[100]>")
 
     except Exception:
         logger.exception("Live-chat request handler failed")
