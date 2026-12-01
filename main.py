@@ -1157,6 +1157,12 @@ def pending_job_notice(job):
 
     return "Ответ ещё готовится."
 
+def pending_job_response(body, job):
+    """В живом разговоре не озвучивает промежуточное ожидание."""
+    if job and job.get("kind") == "live_chat":
+        return make_response(body, "", tts="sil <[100]>")
+
+    return make_response(body, pending_job_notice(job))
 
 def repeat_answer_index(text):
     """0 — последний ответ, 1 — предыдущий; None — не команда повтора."""
@@ -4575,8 +4581,7 @@ async def main(body: dict):
         if job and job.get("status") == "pending":
             with jobs_lock:
                 current = search_jobs.get(job_key)
-                notice = pending_job_notice(current) if current else "Хорошо"
-            return make_response(body, notice)
+            return pending_job_response(body, current)
         if job and job.get("status") == "ready":
             return deliver_job_part(body, job_key, job)
         if job and job.get("status") == "error":
@@ -4638,7 +4643,7 @@ async def main(body: dict):
                     notice = "Хорошо"
 
             if notice is not None:
-                return make_response(body, notice)
+                return pending_job_response(body, job)
             # Задача успела завершиться между проверками — ниже выдадим результат.
         else:
             # Короткая реплика может оказаться оговоркой. Сохраняем задачу,
