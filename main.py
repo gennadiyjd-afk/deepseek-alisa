@@ -566,8 +566,8 @@ def normalize_live_chat_command(text):
 def is_live_chat_start_command(text):
     command = normalize_live_chat_command(text)
     return command in {
-        "давай побеседуем",
-        "алиса давай побеседуем",
+        "перейди в режим беседы",
+        "алиса перейди в режим беседы",
         "начнем разговор",
         "начни разговор",
     }
