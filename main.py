@@ -2667,7 +2667,7 @@ def ask_ai(messages, timeout=25, max_tokens=1000):
                     "Content-Type": "application/json",
                 },
                 json={
-                    "model": "deepseek/deepseek-v4-pro",
+                    "model": "deepseek/deepseek-flash",
                     "messages": messages,
                     "thinking": {"type": "disabled"},
                     "max_tokens": current_max_tokens,
