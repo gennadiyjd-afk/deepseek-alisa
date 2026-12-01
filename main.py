@@ -4389,6 +4389,7 @@ async def main(body: dict):
             latest_answers.pop(job_key, None)
             completed_answers.pop(job_key, None)
             persist_job_maps()
+        delete_live_chat_state(job_key)
         logger.info(
             "New skill session: cleared answer/topic state (session.new=%s, empty_utterance=%s, key=%s)",
             session_is_new, not bool(user_text), job_key[:12],
