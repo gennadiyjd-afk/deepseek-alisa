@@ -243,8 +243,13 @@ def monitor_delayed_job(job_key, job_id):
                 return
 
             send_bridge_wait_command(job_key, job_id)
-            time.sleep(AUTO_WAIT_REPEAT_INTERVAL)
+            with jobs_lock:
+                current = search_jobs.get(job_key)
+                repeat_interval = float(
+                    current.get("auto_wait_repeat_interval", AUTO_WAIT_REPEAT_INTERVAL)
+                ) if current and current.get("job_id") == job_id else AUTO_WAIT_REPEAT_INTERVAL
 
+            time.sleep(repeat_interval)
     threading.Thread(
         target=run,
         daemon=True,
@@ -807,6 +812,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_wait_initial_delay": 0.01,
         "auto_wait_command_cooldown": 0.01,
         "auto_delivery_retry_interval": 0.01,
+        "auto_wait_repeat_interval": 3,
         "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
