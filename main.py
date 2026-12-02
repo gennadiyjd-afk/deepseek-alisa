@@ -153,37 +153,32 @@ def wake_tts_bridge_on_skill_launch():
 
 
 def send_bridge_wait_command(job_key, job_id):
-    """Передаёт станции служебную команду ожидания без параллельных запросов."""
+    """Передаёт станции команду навыку и не произносит её как обычную фразу."""
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("Automatic wait command skipped: TTS bridge is not configured")
         return False
 
+    # Новая задача могла появиться после того, как предыдущая реплика
+    # остановила мост. Перед первой командой ожидания обязательно снова
+    # разрешаем автоматические команды моста.
+    if not activate_tts_bridge_session():
+        logger.warning("Automatic wait command skipped: bridge session is inactive")
+        return False
+
     now = time.time()
-    needs_activation = False
     with jobs_lock:
         current = search_jobs.get(job_key)
         if (
             not current
             or current.get("job_id") != job_id
             or not current.get("auto_delivery")
-            or (
-                current.get("status") not in ("pending", "ready")
-                and not (
-                    current.get("kind") == "live_chat"
-                    and current.get("status") == "error"
-                )
-            )
+            or current.get("status") not in ("pending", "ready")
         ):
             return False
 
-        # После выдачи первого фрагмента опрос прекращается: следующая
-        # команда ожидания могла бы случайно запросить следующую часть.
+        # Если первый фрагмент уже выдан, повторная автоматическая команда
+        # не должна случайно запросить следующий фрагмент ответа.
         if current.get("status") == "ready" and int(current.get("part_index", 0)) > 0:
-            return False
-
-        # Монитор и поток автодоставки могут одновременно заметить готовность.
-        # Разрешаем только один запрос моста в каждый момент времени.
-        if current.get("auto_wait_command_in_flight"):
             return False
 
         last_sent = float(current.get("auto_wait_last_sent_at", 0) or 0)
@@ -193,43 +188,10 @@ def send_bridge_wait_command(job_key, job_id):
         if now - last_sent < cooldown:
             return False
 
-        current["auto_wait_command_in_flight"] = True
         current["auto_wait_last_sent_at"] = now
-        # Для живого разговора достаточно активировать мост один раз на реплику.
-        # Для остальных режимов сохраняем прежнюю активацию перед каждой командой.
-        needs_activation = (
-            current.get("kind") != "live_chat"
-            or not bool(current.get("auto_wait_bridge_activated"))
-        )
-        if current.get("kind") != "live_chat":
-            persist_job_maps()
+        persist_job_maps()
 
     try:
-        # Активация моста выполняется один раз на задачу, а не перед каждым
-        # полусекундным опросом. Если активация не удалась, следующая проверка
-        # сможет безопасно повторить её.
-        if needs_activation:
-            if not activate_tts_bridge_session():
-                with jobs_lock:
-                    current = search_jobs.get(job_key)
-                    if current and current.get("job_id") == job_id:
-                        current["auto_wait_command_in_flight"] = False
-                        current["auto_wait_last_sent_at"] = 0
-                        if current.get("kind") != "live_chat":
-                            persist_job_maps()
-                logger.warning("Automatic wait command skipped: bridge session is inactive")
-                return False
-            with jobs_lock:
-                current = search_jobs.get(job_key)
-                if not current or current.get("job_id") != job_id:
-                    return False
-                if current.get("kind") == "live_chat":
-                    current["auto_wait_bridge_activated"] = True
-                else:
-                    persist_job_maps()
-
-        # Этот POST синхронный: следующий опрос начнётся только после его
-        # завершения, поэтому команды не накапливаются и не идут параллельно.
         response = requests.post(
             f"{TTS_BRIDGE_URL}/api/bridge/command",
             headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
@@ -244,21 +206,10 @@ def send_bridge_wait_command(job_key, job_id):
         with jobs_lock:
             current = search_jobs.get(job_key)
             if current and current.get("job_id") == job_id:
-                current["auto_wait_last_sent_at"] = 0
-                # Ошибка могла возникнуть из-за того, что мост успели
-                # остановить между session/start и отправкой text_action.
-                # Следующая попытка должна заново активировать мост.
-                current["auto_wait_bridge_activated"] = False
-                if current.get("kind") != "live_chat":
+                if current.get("auto_wait_last_sent_at") == now:
+                    current["auto_wait_last_sent_at"] = 0
                     persist_job_maps()
         return False
-    finally:
-        with jobs_lock:
-            current = search_jobs.get(job_key)
-            if current and current.get("job_id") == job_id:
-                current["auto_wait_command_in_flight"] = False
-                if current.get("kind") != "live_chat":
-                    persist_job_maps()
 
 
 def monitor_delayed_job(job_key, job_id):
@@ -282,29 +233,17 @@ def monitor_delayed_job(job_key, job_id):
                 ):
                     return
                 status = current.get("status")
-                job_kind = current.get("kind")
                 part_index = int(current.get("part_index", 0))
 
             if status == "ready":
                 if part_index == 0:
                     send_bridge_wait_command(job_key, job_id)
                 return
-            if status == "error":
-                if job_kind == "live_chat":
-                    send_bridge_wait_command(job_key, job_id)
-                return
             if status != "pending":
                 return
 
             send_bridge_wait_command(job_key, job_id)
-            with jobs_lock:
-                current = search_jobs.get(job_key)
-                if not current or current.get("job_id") != job_id:
-                    return
-                repeat_interval = float(
-                    current.get("auto_wait_repeat_interval", AUTO_WAIT_REPEAT_INTERVAL)
-                )
-            time.sleep(max(0.1, repeat_interval))
+            time.sleep(AUTO_WAIT_REPEAT_INTERVAL)
 
     threading.Thread(
         target=run,
@@ -861,16 +800,14 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "resume_part_index": 0,
         "user_text": user_text,
         "history": [],
-        "auto_delivery": True,
+        "auto_delivery": False,
         "auto_reading": True,
+        
         "auto_wait_started_at": time.time(),
-        "auto_wait_initial_delay": 0,
-        "auto_wait_repeat_interval": 0.5,
-        "auto_wait_command_cooldown": 0.5,
-        "auto_delivery_retry_interval": 0.5,
-        "auto_wait_last_sent_at": 0,
-        "auto_wait_bridge_activated": False,
-        "auto_wait_command_in_flight": False,
+        "auto_wait_initial_delay": 1,
+        "auto_wait_command_cooldown": 1,
+        "auto_delivery_retry_interval": 1,
+        "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
         "auto_next_thread_started": False,
@@ -882,7 +819,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         search_jobs[job_key] = live_job
         persist_job_maps()
 
-    executor.submit(
+    future = executor.submit(
         live_chat_in_background,
         job_key,
         job_id,
@@ -892,16 +829,52 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         previous_messages,
     )
 
-    # Не удерживаем webhook ради даже короткого ожидания DeepSeek.
-    # Навык сразу возвращает тишину; фоновая генерация и полусекундный
-    # опрос через text_action продолжаются независимо от этого ответа.
-    monitor_delayed_job(job_key, job_id)
-    logger.info(
-        "Live-chat request accepted; returning silent response immediately "
-        "with %.1fs bridge polling",
-        0.5,
-    )
-    return make_response(body, "", tts="sil <[100]>")
+    wait_timeout = 0.3
+
+    try:
+        wrapped = asyncio.shield(asyncio.wrap_future(future))
+        result = await asyncio.wait_for(wrapped, timeout=wait_timeout)
+
+        if result.get("status") == "ready":
+            with jobs_lock:
+                current = search_jobs.get(job_key)
+                if not current or current.get("job_id") != job_id:
+                    return make_response(body, result.get("answer") or "Хорошо")
+
+                current_job = dict(current)
+                parts = current_job.get("parts") or []
+
+                if len(parts) > 1:
+                    return deliver_job_part(body, job_key, current_job)
+
+                search_jobs.pop(job_key, None)
+                persist_job_maps()
+
+            return make_response(body, result.get("answer", ""))
+
+        return make_response(
+            body,
+            "Не удалось получить ответ. Попробуй ещё раз.",
+        )
+
+    except asyncio.TimeoutError:
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if current and current.get("job_id") == job_id:
+                current["auto_delivery"] = True
+                current["auto_wait_started_at"] = time.time()
+                current["auto_wait_last_sent_at"] = 0
+                persist_job_maps()
+
+        monitor_delayed_job(job_key, job_id)
+        return make_response(body, "", tts="sil <[100]>")
+
+    except Exception:
+        logger.exception("Live-chat request handler failed")
+        return make_response(
+            body,
+            "Не удалось получить ответ. Попробуй ещё раз.",
+        )
 
 
 def end_live_chat(body, job_key):
