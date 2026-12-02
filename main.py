@@ -243,13 +243,8 @@ def monitor_delayed_job(job_key, job_id):
                 return
 
             send_bridge_wait_command(job_key, job_id)
-            with jobs_lock:
-                current = search_jobs.get(job_key)
-                repeat_interval = float(
-                    current.get("auto_wait_repeat_interval", AUTO_WAIT_REPEAT_INTERVAL)
-                ) if current and current.get("job_id") == job_id else AUTO_WAIT_REPEAT_INTERVAL
+            time.sleep(AUTO_WAIT_REPEAT_INTERVAL)
 
-            time.sleep(repeat_interval)
     threading.Thread(
         target=run,
         daemon=True,
