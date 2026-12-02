@@ -807,7 +807,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_wait_initial_delay": 0.01,
         "auto_wait_command_cooldown": 0.01,
         "auto_delivery_retry_interval": 0.01,
-        "auto_wait_repeat_interval": 1,
+        "auto_wait_repeat_interval": 2,
         "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
