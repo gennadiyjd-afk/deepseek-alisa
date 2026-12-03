@@ -704,8 +704,10 @@ def live_chat_in_background(
         answer = ask_ai(
             messages,
             timeout=60,
-            max_tokens=300,
+            max_tokens=700,
             log_diagnostics=True,
+            retry_on_length=True,
+            retry_max_tokens=1400,
         ).strip()
         answer = limit_live_chat_answer(answer, max_chars=450)
         if not answer:
@@ -3071,17 +3073,31 @@ def save_job_result(session_id, job_id, result):
         auto_deliver_ready_job(session_id, job_id)
 
 
-def ask_ai(messages, timeout=25, max_tokens=1000, log_diagnostics=False):
+def ask_ai(
+    messages,
+    timeout=25,
+    max_tokens=1000,
+    log_diagnostics=False,
+    retry_on_length=False,
+    retry_max_tokens=None,
+):
     """Запрашивает ответ у RouterAPI с одной повторной попыткой при сбое."""
     if not API_KEY:
         raise RuntimeError("ROUTER_API_KEY is missing")
 
     last_error = None
 
-    # Повторяем только временные сбои и ответы без текста.
+    # Повторяем временные сбои и ответы без текста.
+    # Для живого разговора дополнительно повторяем ответ, если провайдер
+    # явно сообщил, что генерация остановилась из-за лимита токенов.
     # История и результаты Tavily при этом не запрашиваются повторно.
     for attempt in range(2):
-        current_max_tokens = max_tokens if attempt == 0 else max(max_tokens * 2, 4000)
+        if attempt == 0:
+            current_max_tokens = max_tokens
+        elif retry_on_length and retry_max_tokens is not None:
+            current_max_tokens = int(retry_max_tokens)
+        else:
+            current_max_tokens = max(max_tokens * 2, 4000)
         current_timeout = timeout if attempt == 0 else max(timeout, 75)
 
         if attempt:
@@ -3155,17 +3171,34 @@ def ask_ai(messages, timeout=25, max_tokens=1000, log_diagnostics=False):
             answer = "\n".join(parts).strip()
 
         if answer:
+            finish_reason = str(choice.get("finish_reason") or "").lower()
             if log_diagnostics:
                 usage = data.get("usage") or {}
                 logger.info(
                     "LIVE_CHAT_DIAG: attempt=%s, finish_reason=%s, "
                     "answer_chars=%s, max_tokens=%s, usage=%s",
                     attempt + 1,
-                    choice.get("finish_reason"),
+                    finish_reason or None,
                     len(answer),
                     current_max_tokens,
                     usage,
                 )
+
+            if retry_on_length and finish_reason == "length":
+                if attempt == 0:
+                    logger.warning(
+                        "RouterAPI truncated live-chat answer at token limit; "
+                        "retrying with max_tokens=%s",
+                        retry_max_tokens if retry_max_tokens is not None else max(max_tokens * 2, 4000),
+                    )
+                    continue
+                logger.error(
+                    "RouterAPI live-chat answer is still truncated after retry; "
+                    "discarding incomplete answer (max_tokens=%s, chars=%s)",
+                    current_max_tokens,
+                    len(answer),
+                )
+                raise RuntimeError("Live-chat answer truncated by token limit")
 
             if attempt:
                 logger.info("RouterAPI response recovered on retry")
