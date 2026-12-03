@@ -701,7 +701,12 @@ def live_chat_in_background(
             previous_messages,
             starting=not previous_messages,
         )
-        answer = ask_ai(messages, timeout=60, max_tokens=300).strip()
+        answer = ask_ai(
+            messages,
+            timeout=60,
+            max_tokens=300,
+            log_diagnostics=True,
+        ).strip()
         answer = limit_live_chat_answer(answer, max_chars=450)
         if not answer:
             raise RuntimeError("Empty live-chat answer")
@@ -3066,7 +3071,7 @@ def save_job_result(session_id, job_id, result):
         auto_deliver_ready_job(session_id, job_id)
 
 
-def ask_ai(messages, timeout=25, max_tokens=1000):
+def ask_ai(messages, timeout=25, max_tokens=1000, log_diagnostics=False):
     """Запрашивает ответ у RouterAPI с одной повторной попыткой при сбое."""
     if not API_KEY:
         raise RuntimeError("ROUTER_API_KEY is missing")
@@ -3150,6 +3155,18 @@ def ask_ai(messages, timeout=25, max_tokens=1000):
             answer = "\n".join(parts).strip()
 
         if answer:
+            if log_diagnostics:
+                usage = data.get("usage") or {}
+                logger.info(
+                    "LIVE_CHAT_DIAG: attempt=%s, finish_reason=%s, "
+                    "answer_chars=%s, max_tokens=%s, usage=%s",
+                    attempt + 1,
+                    choice.get("finish_reason"),
+                    len(answer),
+                    current_max_tokens,
+                    usage,
+                )
+
             if attempt:
                 logger.info("RouterAPI response recovered on retry")
             return answer
