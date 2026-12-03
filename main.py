@@ -86,7 +86,7 @@ TTS_BRIDGE_URL = os.getenv("TTS_BRIDGE_URL", "").rstrip("/")
 TTS_BRIDGE_SECRET = os.getenv("TTS_BRIDGE_SECRET", "")
 AUTO_WAIT_COMMAND = "Алиса, я жду"
 AUTO_WAIT_INITIAL_DELAY = 7
-AUTO_WAIT_REPEAT_INTERVAL = 7
+AUTO_WAIT_REPEAT_INTERVAL = 10
 AUTO_WAIT_COMMAND_COOLDOWN = 15
 
 
@@ -804,9 +804,9 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_reading": True,
         
         "auto_wait_started_at": time.time(),
-        "auto_wait_initial_delay": 0.01,
-        "auto_wait_command_cooldown": 0.01,
-        "auto_delivery_retry_interval": 0.01,
+        "auto_wait_initial_delay": 1,
+        "auto_wait_command_cooldown": 1,
+        "auto_delivery_retry_interval": 1,
         "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
@@ -829,7 +829,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         previous_messages,
     )
 
-    wait_timeout = 0.00
+    wait_timeout = 0.3
 
     try:
         wrapped = asyncio.shield(asyncio.wrap_future(future))
