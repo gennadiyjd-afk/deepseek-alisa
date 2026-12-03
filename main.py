@@ -77,7 +77,6 @@ REDIS_AVAILABLE = bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
 # Оно намеренно не входит в REDIS_STATE_KEY и не очищается при session.new.
 LIVE_CHAT_REDIS_PREFIX = "deepseek-alisa:live-chat:v1:"
 LIVE_CHAT_HISTORY_LIMIT = 24  # 12 пар user/assistant
-LIVE_CHAT_TARGET_CHARS = 350  # Ориентир длины одной реплики; можно менять здесь
 LIVE_CHAT_MEMORY = {}  # fallback, если Redis временно не настроен
 LIVE_CHAT_LOCK = threading.RLock()
 
@@ -656,11 +655,7 @@ def build_live_chat_messages(user_text, history, starting=False):
         " РЕЖИМ ЖИВОГО РАЗГОВОРА: веди естественную непрерывную беседу. "
         "Не приветствуй и не представляйся заново. Учитывай все предыдущие реплики. "
         "Отвечай живо и по существу, обычно в 2–4 предложениях. "
-        f"Ориентируйся примерно на {LIVE_CHAT_TARGET_CHARS} символов с пробелами на всю реплику. "
-        "Это ориентир, а не жёсткий предел: если последнее предложение началось в пределах ориентира, "
-        "обязательно закончи его целиком, даже если для этого реплика станет длиннее. "
-        "После этого предложения сразу заверши ответ и не начинай следующее. "
-        "Не обрывай предложения и слова, не добавляй многоточие вместо окончания мысли. "
+        "Каждая реплика должна быть не длиннее 350 символов, включая пробелы. "
         "Не развивай длинные рассуждения, не составляй списки и не разбивай ответ на части. "
         "Если тема требует подробностей, дай короткую основную мысль и дождись уточняющего вопроса. "
         "Не упоминай технические команды, Redis, режим или устройство навыка. "
@@ -677,6 +672,23 @@ def build_live_chat_messages(user_text, history, starting=False):
     messages.append(current)
     return messages
 
+def limit_live_chat_answer(text, max_chars=350):
+    """Ограничивает реплику живого разговора одним коротким блоком."""
+    text = str(text or "").strip()
+    if len(text) <= max_chars:
+        return text
+
+    shortened = text[:max_chars]
+    sentence_end = max(
+        shortened.rfind("."),
+        shortened.rfind("!"),
+        shortened.rfind("?"),
+        shortened.rfind("…"),
+    )
+    if sentence_end >= int(max_chars * 0.55):
+        return shortened[:sentence_end + 1].rstrip()
+
+    return shortened.rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
 def live_chat_in_background(
     job_key, job_id, request_id, generation, user_text, previous_messages
 ):
@@ -687,9 +699,8 @@ def live_chat_in_background(
             previous_messages,
             starting=not previous_messages,
         )
-        # Не обрезаем готовый ответ: целое последнее предложение может
-        # немного превысить ориентир LIVE_CHAT_TARGET_CHARS.
-        answer = ask_ai(messages, timeout=60, max_tokens=500).strip()
+        answer = ask_ai(messages, timeout=60, max_tokens=300).strip()
+        answer = limit_live_chat_answer(answer, max_chars=350)
         if not answer:
             raise RuntimeError("Empty live-chat answer")
 
