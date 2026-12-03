@@ -1798,6 +1798,7 @@ def deliver_job_part(body, job_key, job):
         if (
             is_last
             and current.get("kind") != "live_chat"
+            and not current.get("suppress_closing_prompt")
             and not answer.rstrip().endswith("Чем я ещё могу помочь?")
         ):
             answer = answer.rstrip() + " Чем я ещё могу помочь?"
@@ -4429,6 +4430,10 @@ async def main(body: dict):
     # Новый job_id инвалидирует старые таймеры и отложенные команды.
     if is_repeat_answer_command(user_text):
         requested_answer_index = repeat_answer_index(user_text)
+        # Повтор внутри живого разговора не должен завершаться обычной
+        # заключительной фразой «Чем я ещё могу помочь?».
+        live_chat_state = load_live_chat_state(job_key) or {}
+        repeat_inside_live_chat = bool(live_chat_state.get("active"))
         with jobs_lock:
             answer_records = completed_answers.get(job_key, [])
             if requested_answer_index == 1 and len(answer_records) > 1:
@@ -4498,6 +4503,7 @@ async def main(body: dict):
             "auto_next_generation": 0,
             "auto_next_thread_started": False,
             "last_part_playing": False,
+            "suppress_closing_prompt": repeat_inside_live_chat,
         }
         with jobs_lock:
             prepare_job_parts(replay_job, replay_answer)
