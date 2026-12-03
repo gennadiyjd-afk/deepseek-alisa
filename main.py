@@ -77,6 +77,7 @@ REDIS_AVAILABLE = bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
 # Оно намеренно не входит в REDIS_STATE_KEY и не очищается при session.new.
 LIVE_CHAT_REDIS_PREFIX = "deepseek-alisa:live-chat:v1:"
 LIVE_CHAT_HISTORY_LIMIT = 24  # 12 пар user/assistant
+LIVE_CHAT_TARGET_CHARS = 350  # Ориентир длины одной реплики; можно менять здесь
 LIVE_CHAT_MEMORY = {}  # fallback, если Redis временно не настроен
 LIVE_CHAT_LOCK = threading.RLock()
 
@@ -86,7 +87,7 @@ TTS_BRIDGE_URL = os.getenv("TTS_BRIDGE_URL", "").rstrip("/")
 TTS_BRIDGE_SECRET = os.getenv("TTS_BRIDGE_SECRET", "")
 AUTO_WAIT_COMMAND = "Алиса, я жду"
 AUTO_WAIT_INITIAL_DELAY = 7
-AUTO_WAIT_REPEAT_INTERVAL = 10
+AUTO_WAIT_REPEAT_INTERVAL = 7
 AUTO_WAIT_COMMAND_COOLDOWN = 15
 
 
@@ -655,7 +656,11 @@ def build_live_chat_messages(user_text, history, starting=False):
         " РЕЖИМ ЖИВОГО РАЗГОВОРА: веди естественную непрерывную беседу. "
         "Не приветствуй и не представляйся заново. Учитывай все предыдущие реплики. "
         "Отвечай живо и по существу, обычно в 2–4 предложениях. "
-        "Каждая реплика должна быть не длиннее 350 символов, включая пробелы. "
+        f"Ориентируйся примерно на {LIVE_CHAT_TARGET_CHARS} символов с пробелами на всю реплику. "
+        "Это ориентир, а не жёсткий предел: если последнее предложение началось в пределах ориентира, "
+        "обязательно закончи его целиком, даже если для этого реплика станет длиннее. "
+        "После этого предложения сразу заверши ответ и не начинай следующее. "
+        "Не обрывай предложения и слова, не добавляй многоточие вместо окончания мысли. "
         "Не развивай длинные рассуждения, не составляй списки и не разбивай ответ на части. "
         "Если тема требует подробностей, дай короткую основную мысль и дождись уточняющего вопроса. "
         "Не упоминай технические команды, Redis, режим или устройство навыка. "
@@ -672,23 +677,6 @@ def build_live_chat_messages(user_text, history, starting=False):
     messages.append(current)
     return messages
 
-def limit_live_chat_answer(text, max_chars=350):
-    """Ограничивает реплику живого разговора одним коротким блоком."""
-    text = str(text or "").strip()
-    if len(text) <= max_chars:
-        return text
-
-    shortened = text[:max_chars]
-    sentence_end = max(
-        shortened.rfind("."),
-        shortened.rfind("!"),
-        shortened.rfind("?"),
-        shortened.rfind("…"),
-    )
-    if sentence_end >= int(max_chars * 0.55):
-        return shortened[:sentence_end + 1].rstrip()
-
-    return shortened.rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
 def live_chat_in_background(
     job_key, job_id, request_id, generation, user_text, previous_messages
 ):
@@ -699,8 +687,9 @@ def live_chat_in_background(
             previous_messages,
             starting=not previous_messages,
         )
-        answer = ask_ai(messages, timeout=60, max_tokens=300).strip()
-        answer = limit_live_chat_answer(answer, max_chars=350)
+        # Не обрезаем готовый ответ: целое последнее предложение может
+        # немного превысить ориентир LIVE_CHAT_TARGET_CHARS.
+        answer = ask_ai(messages, timeout=60, max_tokens=500).strip()
         if not answer:
             raise RuntimeError("Empty live-chat answer")
 
@@ -804,9 +793,9 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_reading": True,
         
         "auto_wait_started_at": time.time(),
-        "auto_wait_initial_delay": 1,
-        "auto_wait_command_cooldown": 1,
-        "auto_delivery_retry_interval": 1,
+        "auto_wait_initial_delay": 0.01,
+        "auto_wait_command_cooldown": 0.01,
+        "auto_delivery_retry_interval": 0.01,
         "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
@@ -829,7 +818,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         previous_messages,
     )
 
-    wait_timeout = 0.3
+    wait_timeout = 0.00
 
     try:
         wrapped = asyncio.shield(asyncio.wrap_future(future))
