@@ -737,6 +737,20 @@ def live_chat_in_background(
             ):
                 current.update(result)
                 prepare_job_parts(current, answer)
+
+                # Ответы «Живого разговора» тоже входят в общий список двух
+                # последних ответов, чтобы «Повтори ответ» не брал устаревшую
+                # запись от обычного режима.
+                answer_text = str(current.get("answer") or "").strip()
+                if answer_text:
+                    latest_answers[job_key] = {
+                        "answer": answer_text,
+                        "user_text": str(current.get("user_text") or ""),
+                        "history": current.get("history", [])[-4:],
+                        "updated_at": int(time.time()),
+                    }
+                    remember_completed_answer(job_key, current)
+
                 persist_job_maps()
                 should_deliver = bool(current.get("auto_delivery"))
             else:
@@ -1798,7 +1812,7 @@ def deliver_job_part(body, job_key, job):
         if (
             is_last
             and current.get("kind") != "live_chat"
-            and not current.get("suppress_closing_prompt")
+            and not current.get("suppress_closing_phrase")
             and not answer.rstrip().endswith("Чем я ещё могу помочь?")
         ):
             answer = answer.rstrip() + " Чем я ещё могу помочь?"
@@ -1823,10 +1837,11 @@ def deliver_job_part(body, job_key, job):
             original_text = current.get("user_text", "")
             original_history = current.get("history", [])
             complete_answer = current.get("answer", "")
-            final_history = original_history[-3:] + [
-                {"role": "user", "content": original_text[:400]},
-                {"role": "assistant", "content": complete_answer[:400]},
-            ]
+            if not current.get("suppress_closing_phrase"):
+                final_history = original_history[-3:] + [
+                    {"role": "user", "content": original_text[:400]},
+                    {"role": "assistant", "content": complete_answer[:400]},
+                ]
             persist_job_maps()
             schedule_final = True
         else:
@@ -4430,10 +4445,10 @@ async def main(body: dict):
     # Новый job_id инвалидирует старые таймеры и отложенные команды.
     if is_repeat_answer_command(user_text):
         requested_answer_index = repeat_answer_index(user_text)
-        # Повтор внутри живого разговора не должен завершаться обычной
-        # заключительной фразой «Чем я ещё могу помочь?».
-        live_chat_state = load_live_chat_state(job_key) or {}
-        repeat_inside_live_chat = bool(live_chat_state.get("active"))
+        # Повтор внутри активного «Живого разговора» не должен добавлять
+        # стандартную завершающую фразу обычного режима ответов.
+        repeat_live_state = load_live_chat_state(job_key) or {}
+        repeat_during_live_chat = bool(repeat_live_state.get("active"))
         with jobs_lock:
             answer_records = completed_answers.get(job_key, [])
             if requested_answer_index == 1 and len(answer_records) > 1:
@@ -4503,7 +4518,7 @@ async def main(body: dict):
             "auto_next_generation": 0,
             "auto_next_thread_started": False,
             "last_part_playing": False,
-            "suppress_closing_prompt": repeat_inside_live_chat,
+            "suppress_closing_phrase": repeat_during_live_chat,
         }
         with jobs_lock:
             prepare_job_parts(replay_job, replay_answer)
