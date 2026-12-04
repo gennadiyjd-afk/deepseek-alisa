@@ -649,29 +649,39 @@ def delete_live_chat_state(job_key):
 
 
 def build_live_chat_messages(user_text, history, starting=False):
-    """Собирает отдельный контекст живого разговора без повторных приветствий."""
-    messages = build_chat_messages(user_text, [])
-    messages[0]["content"] += (
-        " РЕЖИМ ЖИВОГО РАЗГОВОРА: веди естественную непрерывную беседу. "
-        "Не приветствуй и не представляйся заново. Учитывай все предыдущие реплики. "
-        "Отвечай живо и по существу, обычно в 2–4 предложениях. "
-        "Стремись уложить каждую реплику примерно в 350 символов, включая пробелы. "
-        "При необходимости можешь увеличить ответ до 400 символов, чтобы закончить мысль. "
-        "Не начинай новое предложение, если ответ уже достаточно полный. "
-        "Не развивай длинные рассуждения, не составляй списки и не разбивай ответ на части. "
-        "Если тема требует подробностей, дай короткую основную мысль и дождись уточняющего вопроса. "
-        "Не упоминай технические команды, Redis, режим или устройство навыка. "
-        "Если это начало разговора, не предлагай темы самостоятельно. Скажи: «Конечно! О чём сегодня поговорим?» и дождись ответа пользователя."
+    """Формирует независимые инструкции и историю живого разговора."""
+    today_moscow = datetime.now(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y")
+    system_text = (
+        "Ты — DeepSeek Алиса, голосовой ИИ-помощник для навыка Яндекс Алисы. "
+        f"Сегодняшняя дата по московскому времени: {today_moscow}. "
+        "Если пользователь спрашивает сегодняшнюю дату или год, отвечай по этой дате. "
+        "Если спрашивают имя, отвечай: «Я твой интеллектуальный помощник DeepSeek Алиса». "
+        "Всегда говори о себе в женском роде. Обращайся к собеседнику на «ты». "
+        "Отвечай только по-русски. Не называй себя ChatGPT или OpenAI. "
+        "Веди естественную непрерывную беседу и учитывай предыдущие реплики. "
+        "Не приветствуй и не представляйся повторно. "
+        "Каждый ответ — одна короткая, законченная разговорная реплика. "
+        "Ориентир — 350–400 символов вместе с пробелами, обычно 2–4 предложения. "
+        "Отвечай живо и по существу. Не составляй списки и не развивай длинные рассуждения. "
+        "Если тема требует подробностей, изложи главную мысль и дождись уточняющего вопроса. "
+        "Не начинай новое предложение, если основная мысль уже изложена. "
+        "Не обрывай ответ на полуслове или посреди мысли. "
+        "Не упоминай технические команды, Redis или устройство навыка."
     )
-    # build_chat_messages добавил текущую реплику последней; сначала вставляем старую историю.
-    current = messages.pop()
+    if starting:
+        system_text += (
+            " Это начало разговора. Не предлагай темы самостоятельно. "
+            "Скажи: «Конечно! О чём сегодня поговорим?» и дождись ответа пользователя."
+        )
+
+    messages = [{"role": "system", "content": system_text}]
     for item in history[-LIVE_CHAT_HISTORY_LIMIT:]:
         if isinstance(item, dict) and item.get("role") in ("user", "assistant"):
             messages.append({
                 "role": item["role"],
                 "content": str(item.get("content") or "")[:4000],
             })
-    messages.append(current)
+    messages.append({"role": "user", "content": user_text})
     return messages
 
 def limit_live_chat_answer(text, max_chars=450):
@@ -894,29 +904,28 @@ def live_chat_in_background(
             starting=not previous_messages,
         )
         streamed_chunks = []
+        answer_published = False
 
-        def publish_limited_chunk(chunk):
-            current_length = len(" ".join(streamed_chunks))
-            remaining = 450 - current_length
-            if remaining <= 0:
-                return
+        def collect_stream_chunk(chunk):
+            # Во время генерации только собираем текст; Алисе пока ничего не отправляем.
             chunk = str(chunk or "").strip()
-            if len(chunk) > remaining:
-                chunk = chunk[:remaining].rsplit(" ", 1)[0].rstrip(" ,;:")
             if chunk:
                 streamed_chunks.append(chunk)
-                publish_live_chat_chunk(job_key, job_id, chunk)
 
-        ask_ai_stream(
+        answer = ask_ai_stream(
             messages,
-            publish_limited_chunk,
+            collect_stream_chunk,
             timeout=60,
             max_tokens=700,
-        )
-        # Сохраняем именно тот полный текст, фрагменты которого были переданы на озвучивание.
-        answer = " ".join(streamed_chunks).strip()
+        ).strip()
+        if not answer:
+            answer = "".join(streamed_chunks).strip()
         if not answer:
             raise RuntimeError("Empty live-chat answer")
+
+        # Одна законченная реплика отправляется Алисе ровно одним блоком.
+        publish_live_chat_chunk(job_key, job_id, answer)
+        answer_published = True
 
         with LIVE_CHAT_LOCK:
             state = load_live_chat_state(job_key) or {}
@@ -982,6 +991,9 @@ def live_chat_in_background(
         if not answer and 'streamed_chunks' in locals() and streamed_chunks:
             answer = " ".join(streamed_chunks).strip()
         if answer:
+            if not locals().get("answer_published", False):
+                publish_live_chat_chunk(job_key, job_id, answer)
+                answer_published = True
             # Если соединение оборвалось после получения текста, сохраняем
             # уже полученную реплику как завершённую, не теряя её из памяти.
             partial = answer.strip()
