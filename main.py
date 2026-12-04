@@ -701,8 +701,8 @@ def limit_live_chat_answer(text, max_chars=450):
         return shortened[:sentence_end + 1].rstrip()
 
     return shortened.rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
-def split_live_stream_buffer(buffer, force=False, chunk_size=350):
-    """Выделяет законченные предложения из потока, собирая фрагменты до ~350 знаков."""
+def split_live_stream_buffer(buffer, force=False, chunk_size=150):
+    """Выделяет короткие законченные фрагменты потока для ранней озвучки."""
     text = str(buffer or "")
     ready = []
     pending = ""
@@ -744,7 +744,8 @@ def split_live_stream_buffer(buffer, force=False, chunk_size=350):
                     pending = piece
         else:
             pending = (pending + " " + sentence).strip()
-        if len(pending) >= 260:
+        # Каждое законченное предложение можно озвучивать сразу.
+        if pending:
             ready.append(pending.strip())
             pending = ""
 
@@ -775,7 +776,10 @@ def split_live_stream_buffer(buffer, force=False, chunk_size=350):
             if piece:
                 ready.append(piece)
 
-    return ready, (pending + " " + text).strip()
+    # Сохраняем пробел на границе сетевых порций: иначе слова,
+    # пришедшие в соседних SSE-событиях, могут склеиться.
+    remaining = (pending + " " + text) if pending and text else (pending or text)
+    return ready, remaining.lstrip()
 
 
 def ask_ai_stream(messages, on_chunk, timeout=60, max_tokens=700):
@@ -834,13 +838,13 @@ def ask_ai_stream(messages, on_chunk, timeout=60, max_tokens=700):
                 continue
             full_answer.append(content)
             buffer += content
-            chunks, buffer = split_live_stream_buffer(buffer, force=False, chunk_size=350)
+            chunks, buffer = split_live_stream_buffer(buffer, force=False, chunk_size=150)
             for chunk in chunks:
                 on_chunk(chunk)
     finally:
         response.close()
 
-    tail_chunks, buffer = split_live_stream_buffer(buffer, force=True, chunk_size=350)
+    tail_chunks, buffer = split_live_stream_buffer(buffer, force=True, chunk_size=150)
     for chunk in tail_chunks:
         on_chunk(chunk)
     answer = "".join(full_answer).strip()
@@ -907,10 +911,16 @@ def live_chat_in_background(
         answer_published = False
 
         def collect_stream_chunk(chunk):
-            # Во время генерации только собираем текст; Алисе пока ничего не отправляем.
+            # Передаём каждый готовый фрагмент Алисе сразу, не дожидаясь
+            # окончания генерации всей реплики.
+            nonlocal answer_published
             chunk = str(chunk or "").strip()
             if chunk:
                 streamed_chunks.append(chunk)
+                # Ставим флаг до публикации: при исключении нельзя повторно
+                # отправлять уже начатую потоковую реплику целиком.
+                answer_published = True
+                publish_live_chat_chunk(job_key, job_id, chunk)
 
         answer = ask_ai_stream(
             messages,
@@ -923,9 +933,8 @@ def live_chat_in_background(
         if not answer:
             raise RuntimeError("Empty live-chat answer")
 
-        # Одна законченная реплика отправляется Алисе ровно одним блоком.
-        publish_live_chat_chunk(job_key, job_id, answer)
-        answer_published = True
+        # Все части уже опубликованы по мере поступления из потока.
+        # Повторно отправлять полный ответ нельзя: это вызвало бы дублирование речи.
 
         with LIVE_CHAT_LOCK:
             state = load_live_chat_state(job_key) or {}
