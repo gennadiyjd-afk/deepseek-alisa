@@ -14,7 +14,10 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Header
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-app = FastAPI(title="Yandex Alice TTS test")
+app = FastAPI(
+    title="Yandex Alice TTS test",
+    telemetry={"tracing": False, "metrics": False, "logs": False},
+)
 security = HTTPBasic()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("alice_tts_test")
