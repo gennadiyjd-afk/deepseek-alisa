@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 
 from rutextnorm import normalize_russian
 
-app = FastAPI()
+app = FastAPI(telemetry={"tracing": False, "metrics": False, "logs": False})
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("deepseek_alisa")
@@ -5248,4 +5248,3 @@ async def main(body: dict):
             body,
             "Не удалось получить ответ. Попробуй, пожалуйста, ещё раз.",
         )
-
