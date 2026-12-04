@@ -795,7 +795,7 @@ def ask_ai_stream(messages, on_chunk, timeout=60, max_tokens=700):
     full_answer = []
     finish_reason = None
     try:
-        for raw_line in response.iter_lines(decode_unicode=True):
+        for raw_line in response.iter_lines(decode_unicode=False):
             if not raw_line:
                 continue
             line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
