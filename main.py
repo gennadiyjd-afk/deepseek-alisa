@@ -691,25 +691,230 @@ def limit_live_chat_answer(text, max_chars=450):
         return shortened[:sentence_end + 1].rstrip()
 
     return shortened.rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+def split_live_stream_buffer(buffer, force=False, chunk_size=350):
+    """Выделяет законченные предложения из потока, собирая фрагменты до ~350 знаков."""
+    text = str(buffer or "")
+    ready = []
+    pending = ""
+    sentence_end = re.compile(r"[.!?…]+(?:[»”’\"')\]]*)\s+")
+
+    while True:
+        match = sentence_end.search(text)
+        if not match:
+            break
+        sentence = text[:match.end()].strip()
+        text = text[match.end():]
+        if not sentence:
+            continue
+        if pending and len(pending) + 1 + len(sentence) > chunk_size:
+            ready.append(pending.strip())
+            pending = ""
+        if len(sentence) > chunk_size:
+            words = sentence.split()
+            piece = ""
+            for word in words:
+                candidate = (piece + " " + word).strip()
+                if piece and len(candidate) > chunk_size:
+                    if pending:
+                        ready.append(pending.strip())
+                        pending = ""
+                    ready.append(piece.strip())
+                    piece = word
+                    if len(piece) > chunk_size:
+                        ready.append(piece[:chunk_size])
+                        piece = piece[chunk_size:]
+                else:
+                    piece = candidate
+            if piece:
+                if pending and len(pending) + 1 + len(piece) <= chunk_size:
+                    pending = (pending + " " + piece).strip()
+                else:
+                    if pending:
+                        ready.append(pending.strip())
+                    pending = piece
+        else:
+            pending = (pending + " " + sentence).strip()
+        if len(pending) >= 260:
+            ready.append(pending.strip())
+            pending = ""
+
+    if force:
+        tail = text.strip()
+        if tail:
+            if pending and len(pending) + 1 + len(tail) <= chunk_size:
+                pending = (pending + " " + tail).strip()
+            else:
+                if pending:
+                    ready.append(pending.strip())
+                pending = tail
+        if pending:
+            ready.append(pending.strip())
+        return ready, ""
+
+    # Не держим бесконечно длинное предложение без точки.
+    if len(text) >= chunk_size:
+        cut = text.rfind(" ", 0, chunk_size + 1)
+        if cut <= 100:
+            cut = chunk_size
+        if cut > 0:
+            piece = text[:cut].strip()
+            text = text[cut:].lstrip()
+            if pending:
+                ready.append(pending.strip())
+                pending = ""
+            if piece:
+                ready.append(piece)
+
+    return ready, (pending + " " + text).strip()
+
+
+def ask_ai_stream(messages, on_chunk, timeout=60, max_tokens=700):
+    """Читает OpenAI-compatible SSE-поток RouterAPI и передаёт готовые фрагменты."""
+    if not API_KEY:
+        raise RuntimeError("ROUTER_API_KEY is missing")
+
+    response = requests.post(
+        API_URL,
+        headers={
+            "Authorization": f"Bearer {API_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        json={
+            "model": "deepseek/deepseek-v4-flash",
+            "messages": messages,
+            "thinking": {"type": "disabled"},
+            "max_tokens": max_tokens,
+            "stream": True,
+        },
+        stream=True,
+        timeout=(10, timeout),
+    )
+    response.raise_for_status()
+    buffer = ""
+    full_answer = []
+    finish_reason = None
+    try:
+        for raw_line in response.iter_lines(decode_unicode=True):
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else str(raw_line)
+            if not line.startswith("data:"):
+                continue
+            payload_text = line[5:].strip()
+            if payload_text == "[DONE]":
+                break
+            try:
+                payload = json.loads(payload_text)
+            except Exception:
+                continue
+            choices = payload.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0] if isinstance(choices[0], dict) else {}
+            if choice.get("finish_reason"):
+                finish_reason = choice.get("finish_reason")
+            delta = choice.get("delta") or {}
+            content = delta.get("content", "") if isinstance(delta, dict) else ""
+            if isinstance(content, list):
+                content = "".join(
+                    str(item.get("text") or "") for item in content if isinstance(item, dict)
+                )
+            if not isinstance(content, str) or not content:
+                continue
+            full_answer.append(content)
+            buffer += content
+            chunks, buffer = split_live_stream_buffer(buffer, force=False, chunk_size=350)
+            for chunk in chunks:
+                on_chunk(chunk)
+    finally:
+        response.close()
+
+    tail_chunks, buffer = split_live_stream_buffer(buffer, force=True, chunk_size=350)
+    for chunk in tail_chunks:
+        on_chunk(chunk)
+    answer = "".join(full_answer).strip()
+    logger.info(
+        "LIVE_CHAT_STREAM_DIAG: finish_reason=%s, answer_chars=%s",
+        finish_reason,
+        len(answer),
+    )
+    if not answer:
+        raise RuntimeError("Empty live-chat streaming response")
+    if finish_reason == "length":
+        logger.warning("Live-chat streaming response reached token limit")
+    return answer
+
+
+def publish_live_chat_chunk(job_key, job_id, chunk):
+    """Публикует готовый фрагмент и будит Алису, если она ждёт продолжения."""
+    chunk = str(chunk or "").strip()
+    if not chunk:
+        return
+    should_start_delivery = False
+    should_resume_delivery = False
+    with jobs_lock:
+        current = search_jobs.get(job_key)
+        if not current or current.get("job_id") != job_id or current.get("kind") != "live_chat":
+            return
+        current.setdefault("parts", []).append(chunk)
+        current.setdefault("timing_parts", []).append(normalize_russian(chunk))
+        current.setdefault("part_delays", []).append(None)
+        current["status"] = "ready"
+        if current.get("auto_reading_paused"):
+            current["stream_waiting_for_part"] = False
+        elif int(current.get("part_index", 0)) == 0 and not current.get("auto_delivery_thread_started"):
+            current["auto_delivery"] = True
+            should_start_delivery = True
+        elif current.get("stream_waiting_for_part"):
+            current["stream_waiting_for_part"] = False
+            current["auto_reading"] = True
+            should_resume_delivery = True
+        persist_job_maps()
+    if should_start_delivery:
+        auto_deliver_ready_job(job_key, job_id)
+    elif should_resume_delivery:
+        threading.Thread(
+            target=send_bridge_continue_command,
+            args=(job_key, job_id),
+            daemon=True,
+            name=f"live-stream-wake-{job_id[:8]}",
+        ).start()
+
+
 def live_chat_in_background(
     job_key, job_id, request_id, generation, user_text, previous_messages
 ):
-    """Получает ответ и записывает ход только пока тот же разговор остаётся активным."""
+    """Потоково генерирует реплику; историю сохраняет только после полного ответа."""
+    answer = ""
     try:
         messages = build_live_chat_messages(
             user_text,
             previous_messages,
             starting=not previous_messages,
         )
-        answer = ask_ai(
+        streamed_chunks = []
+
+        def publish_limited_chunk(chunk):
+            current_length = len(" ".join(streamed_chunks))
+            remaining = 450 - current_length
+            if remaining <= 0:
+                return
+            chunk = str(chunk or "").strip()
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining].rsplit(" ", 1)[0].rstrip(" ,;:")
+            if chunk:
+                streamed_chunks.append(chunk)
+                publish_live_chat_chunk(job_key, job_id, chunk)
+
+        ask_ai_stream(
             messages,
+            publish_limited_chunk,
             timeout=60,
             max_tokens=700,
-            log_diagnostics=True,
-            retry_on_length=True,
-            retry_max_tokens=1400,
-        ).strip()
-        answer = limit_live_chat_answer(answer, max_chars=450)
+        )
+        # Сохраняем именно тот полный текст, фрагменты которого были переданы на озвучивание.
+        answer = " ".join(streamed_chunks).strip()
         if not answer:
             raise RuntimeError("Empty live-chat answer")
 
@@ -733,8 +938,8 @@ def live_chat_in_background(
             state["pending_user_text"] = ""
             save_live_chat_state(job_key, state)
 
-        result = {"status": "ready", "answer": answer}
-
+        should_finalize_playback = False
+        final_part_text = ""
         with jobs_lock:
             current = search_jobs.get(job_key)
             if (
@@ -742,34 +947,72 @@ def live_chat_in_background(
                 and current.get("job_id") == job_id
                 and current.get("kind") == "live_chat"
             ):
-                current.update(result)
-                prepare_job_parts(current, answer)
+                current["answer"] = answer
+                current["stream_done"] = True
+                current["status"] = "ready"
+                # Если последний опубликованный фрагмент уже передан Алисе,
+                # отмечаем его как последний; если нет — deliver_job_part сделает это.
+                parts = current.get("parts") or []
+                if (
+                    parts
+                    and int(current.get("part_index", 0)) >= len(parts)
+                    and not current.get("auto_reading_paused")
+                    and int(current.get("part_index", 0)) > 0
+                ):
+                    current["last_part_playing"] = True
+                    current["auto_reading"] = False
+                    should_finalize_playback = True
+                    final_part_text = parts[-1]
+                latest_answers[job_key] = {
+                    "answer": answer,
+                    "user_text": str(current.get("user_text") or user_text),
+                    "history": current.get("history", [])[-4:],
+                    "updated_at": int(time.time()),
+                }
+                remember_completed_answer(job_key, current)
+                persist_latest_answer(answer, user_text)
+                persist_job_maps()
 
-                # Ответы «Живого разговора» тоже входят в общий список двух
-                # последних ответов, чтобы «Повтори ответ» не брал устаревшую
-                # запись от обычного режима.
-                answer_text = str(current.get("answer") or "").strip()
-                if answer_text:
+        if should_finalize_playback:
+            schedule_final_part_cleanup(job_key, job_id, normalize_russian(final_part_text))
+        return {"status": "ready", "answer": answer}
+
+    except Exception:
+        logger.exception("Live-chat streaming request failed")
+        if not answer and 'streamed_chunks' in locals() and streamed_chunks:
+            answer = " ".join(streamed_chunks).strip()
+        if answer:
+            # Если соединение оборвалось после получения текста, сохраняем
+            # уже полученную реплику как завершённую, не теряя её из памяти.
+            partial = answer.strip()
+            with LIVE_CHAT_LOCK:
+                state = load_live_chat_state(job_key) or {}
+                if state.get("active_request_id") == request_id:
+                    history = list(state.get("messages") or [])
+                    history.extend([
+                        {"role": "user", "content": user_text[:4000]},
+                        {"role": "assistant", "content": partial[:4000]},
+                    ])
+                    state["messages"] = history[-LIVE_CHAT_HISTORY_LIMIT:]
+                    state["active_request_id"] = None
+                    state["pending_user_text"] = ""
+                    save_live_chat_state(job_key, state)
+            with jobs_lock:
+                current = search_jobs.get(job_key)
+                if current and current.get("job_id") == job_id:
+                    current["answer"] = partial
+                    current["stream_done"] = True
+                    current["status"] = "ready"
                     latest_answers[job_key] = {
-                        "answer": answer_text,
-                        "user_text": str(current.get("user_text") or ""),
+                        "answer": partial,
+                        "user_text": user_text,
                         "history": current.get("history", [])[-4:],
                         "updated_at": int(time.time()),
                     }
                     remember_completed_answer(job_key, current)
-
-                persist_job_maps()
-                should_deliver = bool(current.get("auto_delivery"))
-            else:
-                should_deliver = False
-
-        if should_deliver:
-            auto_deliver_ready_job(job_key, job_id)
-
-        return result
-
-    except Exception:
-        logger.exception("Live-chat background request failed")
+                    persist_latest_answer(partial, user_text)
+                    persist_job_maps()
+            return {"status": "ready", "answer": partial}
 
         with LIVE_CHAT_LOCK:
             state = load_live_chat_state(job_key) or {}
@@ -777,13 +1020,11 @@ def live_chat_in_background(
                 state["active_request_id"] = None
                 state["pending_user_text"] = ""
                 save_live_chat_state(job_key, state)
-
         with jobs_lock:
             current = search_jobs.get(job_key)
             if current and current.get("job_id") == job_id:
-                current.update({"status": "error", "answer": ""})
+                current.update({"status": "error", "answer": "", "stream_done": True})
                 persist_job_maps()
-
         return {"status": "error", "answer": ""}
 
 
@@ -823,8 +1064,12 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "resume_part_index": 0,
         "user_text": user_text,
         "history": [],
-        "auto_delivery": False,
+        "auto_delivery": True,
         "auto_reading": True,
+        "streaming": True,
+        "stream_done": False,
+        "stream_waiting_for_part": False,
+        "auto_delivery_thread_started": False,
         
         "auto_wait_started_at": time.time(),
         "auto_wait_initial_delay": 0.01,
@@ -889,7 +1134,8 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
                 current["auto_wait_last_sent_at"] = 0
                 persist_job_maps()
 
-        monitor_delayed_job(job_key, job_id)
+        # Для потокового живого разговора первый фрагмент сам разбудит мост.
+        # Монитор ожидания здесь создал бы конкурирующие команды получения.
         return make_response(body, "", tts="sil <[100]>")
 
     except Exception:
@@ -1801,6 +2047,15 @@ def deliver_job_part(body, job_key, job):
         index = int(current.get("part_index", 0))
         if index >= len(parts):
             if current.get("kind") == "live_chat":
+                if current.get("streaming") and not current.get("stream_done"):
+                    current["stream_waiting_for_part"] = True
+                    current["auto_reading"] = True
+                    current["status"] = "ready"
+                    persist_job_maps()
+                else:
+                    current["auto_reading"] = False
+                    current["stream_waiting_for_part"] = False
+                    persist_job_maps()
                 return make_response(body, "", tts="sil <[100]>")
             search_jobs.pop(job_key, None)
             persist_job_maps()
@@ -1813,7 +2068,9 @@ def deliver_job_part(body, job_key, job):
         current["current_part_index"] = index
         # До запроса следующего фрагмента возвращаемся к началу текущего.
         current["resume_part_index"] = index
-        is_last = index == len(parts) - 1
+        is_last = index == len(parts) - 1 and (
+            not current.get("streaming") or current.get("stream_done")
+        )
         # Заключительная фраза нужна в обычном режиме,
         # но не в режиме «Живой разговор».
         if (
@@ -4662,24 +4919,33 @@ async def main(body: dict):
             return make_response(body, "Не удалось получить ответ. Попробуй повторить запрос.")
 
     # Пауза сохраняет готовый ответ и текущую часть для повторного чтения.
-    if job and job.get("status") == "ready" and is_pause_command(user_text):
-        logger.info("DIAG handler=pause; active_job_status=ready")
+    if (
+        job
+        and is_pause_command(user_text)
+        and (
+            job.get("status") == "ready"
+            or (job.get("kind") == "live_chat" and job.get("status") == "pending")
+        )
+    ):
+        logger.info("DIAG handler=pause; active_job_status=%s", job.get("status"))
         with jobs_lock:
             current = search_jobs.get(job_key)
             if current and current.get("job_id") == job.get("job_id"):
                 parts = current.get("parts") or []
                 if parts:
-                    # Повторяем текущий фрагмент с начала; авто-продолжение
-                    # заранее передвинет безопасный индекс, если фрагмент завершён.
+                    # Повторяем текущий фрагмент с начала; генерация потока при этом не останавливается.
                     resume_index = resume_index_for_job(current)
                     current["part_index"] = resume_index
                     current["resume_part_index"] = resume_index
+                current["stream_waiting_for_part"] = False
                 current["last_part_playing"] = False
                 current["auto_reading"] = False
                 current["auto_reading_paused"] = True
                 current["auto_next_generation"] = int(current.get("auto_next_generation", 0)) + 1
                 current["auto_next_thread_started"] = False
                 persist_job_maps()
+        if job.get("status") == "pending":
+            stop_tts_bridge_for_interruption()
         return make_response(body, "Хорошо, поставила на паузу. Скажи «Продолжить», когда будешь готов.")
 
     # Окончательный отказ удаляет ответ; пауза выше его сохраняет.
@@ -4704,6 +4970,11 @@ async def main(body: dict):
                 if current and current.get("job_id") == job.get("job_id"):
                     if current.get("status") == "pending":
                         if current.get("kind") == "live_chat":
+                            if continue_command or repair_continue_command:
+                                current["auto_reading_paused"] = False
+                                current["auto_reading"] = True
+                                current["stream_waiting_for_part"] = False
+                                persist_job_maps()
                             return make_response(body, "", tts="sil <[100]>")
                         notice = pending_job_notice(current)
                         job = dict(current)
