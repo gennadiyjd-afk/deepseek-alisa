@@ -1,85 +1,93 @@
-#!/usr/bin/env python3
-"""
-Диагностика Yandex Search API на Render.
-Проверяет DNS/IPv4, затем выполняет запрос через Yandex AI Studio SDK.
-После проверки запускает HTTP-сервер, чтобы Render Web Service не завершался.
-"""
-
 import os
 import socket
-import threading
+import ssl
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import http.server
+import http.client
+import logging
 
-API_KEY = os.environ.get("YANDEX_API_KEY")
-FOLDER_ID = os.environ.get("YANDEX_FOLDER_ID", "b1g6bcieampgfmvqn8v6")
+from yandex_ai_studio_sdk import AIStudio
+
+API_KEY = os.environ.get("YANDEX_API_KEY", "")
+FOLDER_ID = "b1g6bcieampgfmvqn8v6"
 PORT = int(os.environ.get("PORT", "10000"))
 
-# Переключаем gRPC на системный DNS-резолвер до импорта SDK/grpc.
-os.environ["GRPC_DNS_RESOLVER"] = "native"
+HOSTS = [
+    ("Контрольный сайт", "example.com", "/"),
+    ("Сайт Яндекса", "yandex.ru", "/"),
+    ("Yandex Search API", "searchapi.api.cloud.yandex.net", "/"),
+]
 
-# Оставляем для Python системного резолвера только IPv4-адреса.
-_original_getaddrinfo = socket.getaddrinfo
+
+def log(message):
+    print(message, flush=True)
 
 
-def ipv4_only_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    results = _original_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
-    if not results:
-        raise socket.gaierror(f"Для {host} не найден IPv4-адрес")
+def ipv4_addresses(host):
+    results = []
+    try:
+        for item in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
+            address = item[4][0]
+            if address not in results:
+                results.append(address)
+    except Exception as exc:
+        log(f"  DNS IPv4: ОШИБКА: {type(exc).__name__}: {exc}")
     return results
 
 
-socket.getaddrinfo = ipv4_only_getaddrinfo
+class IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to an IPv4 address while preserving TLS SNI."""
+    def __init__(self, host, ip, timeout=8):
+        super().__init__(host, 443, timeout=timeout, context=ssl.create_default_context())
+        self.ip = ip
 
-test_status = {
-    "state": "starting",
-    "dns_ipv4": "not_checked",
-    "tcp_ipv4": "not_checked",
-    "yandex_api": "not_checked",
-    "details": "",
-}
+    def connect(self):
+        raw_socket = socket.create_connection((self.ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_socket, server_hostname=self.host)
 
 
-def check_ipv4():
-    host = "searchapi.api.cloud.yandex.net"
-    print(f"Проверяю DNS IPv4 для {host}...", flush=True)
-    try:
-        addresses = _original_getaddrinfo(
-            host, 443, socket.AF_INET, socket.SOCK_STREAM
-        )
-        ipv4_addresses = sorted({item[4][0] for item in addresses})
-        test_status["dns_ipv4"] = ", ".join(ipv4_addresses)
-        print("DNS IPv4:", ", ".join(ipv4_addresses), flush=True)
+def check_host(label, host, path):
+    log(f"\n--- {label}: {host} ---")
+    addresses = ipv4_addresses(host)
+    if not addresses:
+        log("  Итог: IPv4-адреса не получены.")
+        return
 
-        last_error = None
-        for address in ipv4_addresses:
+    log("  DNS IPv4: " + ", ".join(addresses))
+    connected = False
+
+    for ip in addresses[:3]:
+        started = time.monotonic()
+        try:
+            conn = IPv4HTTPSConnection(host, ip, timeout=8)
+            conn.request("GET", path, headers={"User-Agent": "DeepSeek-Alice-Diagnostic/1.0"})
+            response = conn.getresponse()
+            elapsed = time.monotonic() - started
+            log(f"  HTTPS IPv4 {ip}: HTTP {response.status} {response.reason}; {elapsed:.2f} сек.")
+            response.read(512)
+            conn.close()
+            connected = True
+            break
+        except Exception as exc:
+            elapsed = time.monotonic() - started
+            log(f"  HTTPS IPv4 {ip}: ОШИБКА {type(exc).__name__}: {exc}; {elapsed:.2f} сек.")
             try:
-                with socket.create_connection((address, 443), timeout=10):
-                    test_status["tcp_ipv4"] = f"OK: {address}:443"
-                    print(f"TCP IPv4 соединение успешно: {address}:443", flush=True)
-                    return True
-            except OSError as error:
-                last_error = error
+                conn.close()
+            except Exception:
+                pass
 
-        test_status["tcp_ipv4"] = f"ERROR: {last_error}"
-        print("Ошибка TCP IPv4:", last_error, flush=True)
-        return False
-    except Exception as error:
-        test_status["dns_ipv4"] = f"ERROR: {type(error).__name__}: {error}"
-        print("Ошибка DNS IPv4:", test_status["dns_ipv4"], flush=True)
-        return False
+    if not connected:
+        log("  Итог: HTTPS по IPv4 не установлено.")
 
 
-def run_yandex_search():
+def check_yandex_sdk():
+    log("\n--- Настоящий запрос через Yandex Search API SDK ---")
     if not API_KEY:
-        test_status["yandex_api"] = "ERROR: YANDEX_API_KEY не задан"
-        print(test_status["yandex_api"], flush=True)
+        log("YANDEX_API_KEY не задан в переменных Render.")
         return
 
     try:
-        # Импортируем SDK только после настройки DNS.
-        from yandex_ai_studio_sdk import AIStudio
-
         sdk = AIStudio(folder_id=FOLDER_ID, auth=API_KEY)
         search = sdk.search_api.web("SEARCH_TYPE_RU").configure(
             family_mode="FAMILY_MODE_MODERATE",
@@ -92,58 +100,54 @@ def run_yandex_search():
             max_passages=2,
             localization="LOCALIZATION_RU",
         )
-
-        print("Отправляю тестовый запрос в Yandex Search API...", flush=True)
+        log("Отправляю тестовый запрос...")
         result = search.run(
             "Как работает искусственный интеллект?",
             format="xml",
             page=0,
         )
-        preview = result[:500].decode("utf-8", errors="replace")
-        test_status["yandex_api"] = f"SUCCESS: получено {len(result)} байт"
-        test_status["details"] = preview
-        print("УСПЕХ! Yandex Search API вернул ответ.", flush=True)
-        print("Размер ответа:", len(result), "байт", flush=True)
-        print(preview, flush=True)
-
-    except Exception as error:
-        test_status["yandex_api"] = f"ERROR: {type(error).__name__}: {error}"
-        print("ОШИБКА ПРИ ОБРАЩЕНИИ К YANDEX SEARCH API:", flush=True)
-        print(test_status["yandex_api"], flush=True)
+        log("УСПЕХ: Yandex Search API вернул ответ.")
+        log(f"Размер ответа: {len(result)} байт")
+        if isinstance(result, bytes):
+            log(result[:300].decode("utf-8", errors="replace"))
+        else:
+            log(str(result)[:300])
+    except Exception as exc:
+        log(f"ОШИБКА SDK: {type(exc).__name__}: {exc}")
 
 
-class HealthHandler(BaseHTTPRequestHandler):
+class HealthHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = (
-            "Yandex Search diagnostic service is running.\n"
-            f"State: {test_status['state']}\n"
-            f"IPv4 DNS: {test_status['dns_ipv4']}\n"
-            f"IPv4 TCP: {test_status['tcp_ipv4']}\n"
-            f"Yandex API: {test_status['yandex_api']}\n"
-        ).encode("utf-8")
+        body = b"Yandex Search diagnostic is running\n"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format, *args):
-        print("HTTP:", format % args, flush=True)
+    def do_HEAD(self):
+        body = b""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        log("HTTP: " + (fmt % args))
 
 
-def main():
-    print("=== Диагностика Yandex Search API ===", flush=True)
-    print("gRPC DNS resolver: native; IPv4 only", flush=True)
-
-    check_ipv4()
-    run_yandex_search()
-    test_status["state"] = "completed"
-
-    server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
-    print(f"Диагностика завершена. HTTP-сервер слушает порт {PORT}.", flush=True)
-    print("Проверочный адрес сервиса: /", flush=True)
-    server.serve_forever()
+def run_diagnostics():
+    log("=== Диагностика исходящих соединений Render ===")
+    log("Проверка выполняется отдельно по IPv4 с сохранением TLS SNI.")
+    for label, host, path in HOSTS:
+        check_host(label, host, path)
+    check_yandex_sdk()
+    log("\n=== Диагностика завершена; HTTP-сервер продолжает работу. ===")
 
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.INFO)
+    threading.Thread(target=run_diagnostics, daemon=True, name="network-diagnostics").start()
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
+    log(f"HTTP-сервер слушает порт {PORT}; GET и HEAD поддерживаются.")
+    server.serve_forever()
