@@ -54,10 +54,6 @@ jobs_lock = threading.RLock()
 # Serializes bridge continue/stop HTTP calls so a late timer cannot restart
 # playback after a newer webhook interruption has already stopped the bridge.
 bridge_operation_lock = threading.Lock()
-# Состояние жизненного цикла навыка защищает от запоздавших потоков запуска.
-bridge_skill_state_lock = threading.Lock()
-bridge_skill_generation = 0
-bridge_skill_active = False
 
 # Небольшой серверный кэш снижает число одинаковых запросов к погодным API.
 WEATHER_CACHE = {}
@@ -94,51 +90,16 @@ AUTO_WAIT_REPEAT_INTERVAL = 10
 AUTO_WAIT_COMMAND_COOLDOWN = 15
 
 
-def begin_tts_bridge_skill_session():
-    """Открывает новое поколение моста для нового сеанса навыка."""
-    global bridge_skill_generation, bridge_skill_active
-    with bridge_skill_state_lock:
-        bridge_skill_generation += 1
-        bridge_skill_active = True
-        generation = bridge_skill_generation
-    logger.info("DIAG bridge lifecycle: skill session active generation=%s", generation)
-    return generation
-
-
-def end_tts_bridge_skill_session():
-    """Немедленно запрещает старым потокам запускать мост после выхода."""
-    global bridge_skill_generation, bridge_skill_active
-    with bridge_skill_state_lock:
-        bridge_skill_generation += 1
-        bridge_skill_active = False
-        generation = bridge_skill_generation
-    logger.info("DIAG bridge lifecycle: skill session inactive generation=%s", generation)
-    return generation
-
-
-def bridge_skill_session_is_active(generation=None):
-    with bridge_skill_state_lock:
-        return bool(
-            bridge_skill_active
-            and (generation is None or generation == bridge_skill_generation)
-        )
-
-
 def wake_tts_bridge_on_skill_launch():
-    """Пробуждает мост; устаревший поток не может активировать уже закрытый сеанс."""
-    if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
-        logger.info("TTS bridge wake skipped: bridge URL or secret is not configured")
+    """Пробуждает TTS-мост в фоне и повторяет запрос, пока Render запускается."""
+    if not TTS_BRIDGE_URL:
+        logger.info("TTS bridge wake skipped: bridge URL is not configured")
         return
-
-    generation = begin_tts_bridge_skill_session()
 
     def run():
         deadline = time.monotonic() + 90
         attempt = 0
         while time.monotonic() < deadline:
-            if not bridge_skill_session_is_active(generation):
-                logger.info("DIAG bridge wake cancelled: stale generation=%s", generation)
-                return
             attempt += 1
             try:
                 response = requests.get(
@@ -146,34 +107,34 @@ def wake_tts_bridge_on_skill_launch():
                     timeout=(5, 10),
                 )
                 if response.status_code == 200:
-                    with bridge_operation_lock:
-                        if not bridge_skill_session_is_active(generation):
-                            logger.info(
-                                "DIAG bridge wake activation skipped: session already ended generation=%s",
-                                generation,
-                            )
-                            return
+                    try:
                         start_response = requests.post(
                             f"{TTS_BRIDGE_URL}/api/bridge/session/start",
                             headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
                             timeout=8,
                         )
                         start_response.raise_for_status()
-                        logger.info(
-                            "TTS bridge wake completed: HTTP 200 on attempt %s generation=%s",
-                            attempt,
-                            generation,
-                        )
+                    except Exception:
+                        logger.exception("Could not activate TTS bridge session")
+                    logger.info(
+                        "TTS bridge wake completed: HTTP 200 on attempt %s",
+                        attempt,
+                    )
                     return
                 logger.warning(
                     "TTS bridge is not ready yet: HTTP %s on attempt %s",
                     response.status_code,
                     attempt,
                 )
+                # Повторяем только временные ошибки запуска/шлюза.
                 if response.status_code not in (408, 425, 429) and response.status_code < 500:
                     return
             except requests.RequestException as exc:
-                logger.warning("TTS bridge wake attempt %s failed: %s", attempt, exc)
+                logger.warning(
+                    "TTS bridge wake attempt %s failed: %s",
+                    attempt,
+                    exc,
+                )
 
             remaining = deadline - time.monotonic()
             if remaining > 0:
@@ -192,91 +153,63 @@ def wake_tts_bridge_on_skill_launch():
 
 
 def send_bridge_wait_command(job_key, job_id):
-    """Передаёт станции команду навыку только для действующего сеанса и задачи."""
+    """Передаёт станции команду навыку и не произносит её как обычную фразу."""
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("Automatic wait command skipped: TTS bridge is not configured")
         return False
 
-    diag_id = uuid.uuid4().hex[:10]
-    lock_started = time.monotonic()
-    with bridge_operation_lock:
-        logger.info(
-            "DIAG wait[%s] acquired bridge_operation_lock wait=%.3fs",
-            diag_id,
-            time.monotonic() - lock_started,
-        )
-        if not bridge_skill_session_is_active():
-            logger.info("DIAG wait[%s] rejected: skill session is inactive", diag_id)
+    # Новая задача могла появиться после того, как предыдущая реплика
+    # остановила мост. Перед первой командой ожидания обязательно снова
+    # разрешаем автоматические команды моста.
+    if not activate_tts_bridge_session():
+        logger.warning("Automatic wait command skipped: bridge session is inactive")
+        return False
+
+    now = time.time()
+    with jobs_lock:
+        current = search_jobs.get(job_key)
+        if (
+            not current
+            or current.get("job_id") != job_id
+            or not current.get("auto_delivery")
+            or current.get("status") not in ("pending", "ready")
+        ):
             return False
 
-        now = time.time()
+        # Если первый фрагмент уже выдан, повторная автоматическая команда
+        # не должна случайно запросить следующий фрагмент ответа.
+        if current.get("status") == "ready" and int(current.get("part_index", 0)) > 0:
+            return False
+
+        last_sent = float(current.get("auto_wait_last_sent_at", 0) or 0)
+        cooldown = float(
+            current.get("auto_wait_command_cooldown", AUTO_WAIT_COMMAND_COOLDOWN)
+        )
+        if now - last_sent < cooldown:
+            return False
+
+        current["auto_wait_last_sent_at"] = now
+        persist_job_maps()
+
+    try:
+        response = requests.post(
+            f"{TTS_BRIDGE_URL}/api/bridge/command",
+            headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
+            json={"text": AUTO_WAIT_COMMAND},
+            timeout=25,
+        )
+        response.raise_for_status()
+        logger.info("Automatic text_action command sent for job %s", job_id[:8])
+        return True
+    except Exception:
+        logger.exception("Could not send automatic text_action wait command")
         with jobs_lock:
             current = search_jobs.get(job_key)
-            if (
-                not current
-                or current.get("job_id") != job_id
-                or not current.get("auto_delivery")
-                or current.get("status") not in ("pending", "ready")
-            ):
-                logger.info("DIAG wait[%s] rejected: task is no longer current", diag_id)
-                return False
-            if current.get("status") == "ready" and int(current.get("part_index", 0)) > 0:
-                return False
-            last_sent = float(current.get("auto_wait_last_sent_at", 0) or 0)
-            cooldown = float(
-                current.get("auto_wait_command_cooldown", AUTO_WAIT_COMMAND_COOLDOWN)
-            )
-            if now - last_sent < cooldown:
-                return False
-
-        try:
-            start_response = requests.post(
-                f"{TTS_BRIDGE_URL}/api/bridge/session/start",
-                headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
-                timeout=8,
-            )
-            start_response.raise_for_status()
-            logger.info(
-                "DIAG wait[%s] bridge session activated: HTTP %s",
-                diag_id,
-                start_response.status_code,
-            )
-
-            if not bridge_skill_session_is_active():
-                logger.info("DIAG wait[%s] cancelled: skill session ended during activation", diag_id)
-                return False
-            with jobs_lock:
-                current = search_jobs.get(job_key)
-                if (
-                    not current
-                    or current.get("job_id") != job_id
-                    or not current.get("auto_delivery")
-                    or current.get("status") not in ("pending", "ready")
-                    or (current.get("status") == "ready" and int(current.get("part_index", 0)) > 0)
-                ):
-                    logger.info("DIAG wait[%s] cancelled: task changed during activation", diag_id)
-                    return False
-                current["auto_wait_last_sent_at"] = now
-                persist_job_maps()
-
-            response = requests.post(
-                f"{TTS_BRIDGE_URL}/api/bridge/command",
-                headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET, "X-Diag-Trace": diag_id},
-                json={"text": AUTO_WAIT_COMMAND, "diag_id": diag_id},
-                timeout=25,
-            )
-            response.raise_for_status()
-            logger.info("Automatic text_action command sent for job %s", job_id[:8])
-            return True
-        except Exception:
-            logger.exception("DIAG wait[%s] bridge activation/command failed", diag_id)
-            with jobs_lock:
-                current = search_jobs.get(job_key)
-                if current and current.get("job_id") == job_id:
-                    if current.get("auto_wait_last_sent_at") == now:
-                        current["auto_wait_last_sent_at"] = 0
-                        persist_job_maps()
-            return False
+            if current and current.get("job_id") == job_id:
+                if current.get("auto_wait_last_sent_at") == now:
+                    current["auto_wait_last_sent_at"] = 0
+                    persist_job_maps()
+        return False
 
 
 def monitor_delayed_job(job_key, job_id):
@@ -386,9 +319,6 @@ def send_bridge_continue_command(job_key, job_id, expected_generation=None):
     lock_wait_started = time.monotonic()
     with bridge_operation_lock:
         logger.info("DIAG continue[%s] acquired bridge_operation_lock wait=%.3fs", diag_id, time.monotonic() - lock_wait_started)
-        if not bridge_skill_session_is_active():
-            logger.info("DIAG continue[%s] rejected: skill session is inactive", diag_id)
-            return False
         with jobs_lock:
             current = search_jobs.get(job_key)
             valid = bool(
@@ -932,7 +862,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
             with jobs_lock:
                 current = search_jobs.get(job_key)
                 if not current or current.get("job_id") != job_id:
-                    return make_response(body, result.get("answer") or "Хорошо")
+                    return make_answer_response(body, result.get("answer") or "Хорошо")
 
                 current_job = dict(current)
                 parts = current_job.get("parts") or []
@@ -943,7 +873,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
                 search_jobs.pop(job_key, None)
                 persist_job_maps()
 
-            return make_response(body, result.get("answer", ""))
+            return make_answer_response(body, result.get("answer", ""))
 
         return make_response(
             body,
@@ -1398,34 +1328,23 @@ def stop_tts_bridge_for_interruption():
             return False
 
 
-def activate_tts_bridge_session(job_key=None, job_id=None):
-    """Разрешает команды только внутри действующего сеанса навыка."""
+def activate_tts_bridge_session():
+    """Разрешает автоматические команды моста перед выдачей следующего фрагмента."""
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("Bridge activation skipped: bridge is not configured")
         return False
-
-    with bridge_operation_lock:
-        if not bridge_skill_session_is_active():
-            logger.info("Bridge activation rejected: skill session is inactive")
-            return False
-        if job_key is not None and job_id is not None:
-            with jobs_lock:
-                current = search_jobs.get(job_key)
-                if not current or current.get("job_id") != job_id:
-                    logger.info("Bridge activation rejected: task is no longer current")
-                    return False
-        try:
-            response = requests.post(
-                f"{TTS_BRIDGE_URL}/api/bridge/session/start",
-                headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
-                timeout=8,
-            )
-            response.raise_for_status()
-            logger.info("Bridge session activated: HTTP %s", response.status_code)
-            return True
-        except Exception:
-            logger.exception("Could not activate bridge session")
-            return False
+    try:
+        response = requests.post(
+            f"{TTS_BRIDGE_URL}/api/bridge/session/start",
+            headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
+            timeout=8,
+        )
+        response.raise_for_status()
+        logger.info("Bridge session activated before answer delivery: HTTP %s", response.status_code)
+        return True
+    except Exception:
+        logger.exception("Could not activate bridge session before answer delivery")
+        return False
 
 
 def pause_active_job_for_incoming_utterance(job_key, user_text):
@@ -1472,56 +1391,27 @@ def pause_active_job_for_incoming_utterance(job_key, user_text):
 
 
 def stop_tts_bridge_on_skill_exit():
-    """Закрывает поколение навыка и после текущей операции останавливает мост."""
-    generation = end_tts_bridge_skill_session()
+    """Асинхронно блокирует новые bridge-команды и останавливает воспроизведение."""
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("DIAG bridge_stop skipped: TTS_BRIDGE_URL or TTS_BRIDGE_SECRET is missing")
         return False
 
-    logger.info(
-        "DIAG bridge_stop scheduled: POST /api/bridge/stop generation=%s",
-        generation,
-    )
+    logger.info("DIAG bridge_stop scheduled: POST /api/bridge/stop")
 
     def run():
-        diag_id = uuid.uuid4().hex[:10]
-        lock_started = time.monotonic()
-        with bridge_operation_lock:
-            logger.info(
-                "DIAG bridge_stop[%s] acquired bridge_operation_lock wait=%.3fs",
-                diag_id,
-                time.monotonic() - lock_started,
+        try:
+            response = requests.post(
+                f"{TTS_BRIDGE_URL}/api/bridge/stop",
+                headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
+                timeout=15,
             )
-            if bridge_skill_session_is_active():
-                logger.info(
-                    "DIAG bridge_stop[%s] skipped: a newer skill session is active",
-                    diag_id,
-                )
-                return
-            try:
-                response = requests.post(
-                    f"{TTS_BRIDGE_URL}/api/bridge/stop",
-                    headers={
-                        "X-Bridge-Secret": TTS_BRIDGE_SECRET,
-                        "X-Diag-Trace": diag_id,
-                    },
-                    timeout=20,
-                )
-                logger.info(
-                    "DIAG bridge_stop[%s] response: HTTP %s",
-                    diag_id,
-                    response.status_code,
-                )
-                response.raise_for_status()
-                logger.info("TTS bridge cancellation completed on skill exit")
-            except Exception:
-                logger.exception("DIAG bridge_stop[%s] failed on skill exit", diag_id)
+            logger.info("DIAG bridge_stop response: HTTP %s", response.status_code)
+            response.raise_for_status()
+            logger.info("TTS bridge cancellation completed on skill exit")
+        except Exception:
+            logger.exception("DIAG bridge_stop failed on skill exit")
 
-    threading.Thread(
-        target=run,
-        daemon=True,
-        name="tts-bridge-stop-on-exit",
-    ).start()
+    threading.Thread(target=run, daemon=True, name="tts-bridge-stop-on-exit").start()
     return True
 
 
@@ -1891,6 +1781,43 @@ def prepare_job_parts(job, answer):
     return parts
 
 
+def send_bridge_phrase(phrase):
+    """Отправляет ответ DeepSeek на личную станцию через Quasar phrase_action."""
+    phrase = str(phrase or "").strip()
+    if not phrase:
+        return False
+    if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
+        logger.warning("phrase_action skipped: TTS bridge is not configured")
+        return False
+    if len(phrase) > 500:
+        logger.warning(
+            "phrase_action skipped: phrase is too long (%s characters)",
+            len(phrase),
+        )
+        return False
+
+    try:
+        response = requests.post(
+            f"{TTS_BRIDGE_URL}/api/bridge/say",
+            headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
+            json={"phrase": phrase},
+            timeout=(5, 12),
+        )
+        response.raise_for_status()
+        logger.info("DeepSeek answer sent through phrase_action (%s characters)", len(phrase))
+        return True
+    except Exception:
+        logger.exception("Could not send DeepSeek answer through phrase_action")
+        return False
+
+
+def make_answer_response(body, answer, history=None, end_session=False):
+    """Говорит ответ DeepSeek через мост; при сбое сохраняет штатную озвучку Алисы."""
+    if send_bridge_phrase(answer):
+        return make_response(body, "", history, end_session, tts="sil <[100]>")
+    return make_response(body, answer, history, end_session)
+
+
 def deliver_job_part(body, job_key, job):
     """Выдаёт часть ответа и автоматически планирует чтение следующей."""
     schedule_next = False
@@ -1966,9 +1893,9 @@ def deliver_job_part(body, job_key, job):
             persist_job_maps()
             schedule_next = True
 
-    response = make_response(body, answer, final_history) if final_history is not None else make_response(body, answer)
+    response = make_answer_response(body, answer, final_history) if final_history is not None else make_answer_response(body, answer)
     if schedule_next:
-        activate_tts_bridge_session(job_key, job.get("job_id"))
+        activate_tts_bridge_session()
         schedule_auto_next_part(
             job_key, job.get("job_id"), timing_text,
             pause_after_seconds=delay_after_part or 0.0,
@@ -5017,7 +4944,7 @@ async def main(body: dict):
                     current_job = None
 
             if current_job is None:
-                return make_response(body, answer)
+                return make_answer_response(body, answer)
 
             parts = current_job.get("parts", [answer])
             if len(parts) > 1:
@@ -5033,7 +4960,7 @@ async def main(body: dict):
                 {"role": "user", "content": user_text[:400]},
                 {"role": "assistant", "content": answer[:400]},
             ]
-            return make_response(body, answer, new_history)
+            return make_answer_response(body, answer, new_history)
 
         raise RuntimeError("Background chat returned no answer")
 
