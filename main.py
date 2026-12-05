@@ -862,7 +862,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
             with jobs_lock:
                 current = search_jobs.get(job_key)
                 if not current or current.get("job_id") != job_id:
-                    return make_answer_response(body, result.get("answer") or "Хорошо")
+                    return make_response(body, result.get("answer") or "Хорошо")
 
                 current_job = dict(current)
                 parts = current_job.get("parts") or []
@@ -873,7 +873,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
                 search_jobs.pop(job_key, None)
                 persist_job_maps()
 
-            return make_answer_response(body, result.get("answer", ""))
+            return make_response(body, result.get("answer", ""))
 
         return make_response(
             body,
@@ -1781,43 +1781,6 @@ def prepare_job_parts(job, answer):
     return parts
 
 
-def send_bridge_phrase(phrase):
-    """Отправляет ответ DeepSeek на личную станцию через Quasar phrase_action."""
-    phrase = str(phrase or "").strip()
-    if not phrase:
-        return False
-    if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
-        logger.warning("phrase_action skipped: TTS bridge is not configured")
-        return False
-    if len(phrase) > 500:
-        logger.warning(
-            "phrase_action skipped: phrase is too long (%s characters)",
-            len(phrase),
-        )
-        return False
-
-    try:
-        response = requests.post(
-            f"{TTS_BRIDGE_URL}/api/bridge/say",
-            headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
-            json={"phrase": phrase},
-            timeout=(5, 12),
-        )
-        response.raise_for_status()
-        logger.info("DeepSeek answer sent through phrase_action (%s characters)", len(phrase))
-        return True
-    except Exception:
-        logger.exception("Could not send DeepSeek answer through phrase_action")
-        return False
-
-
-def make_answer_response(body, answer, history=None, end_session=False):
-    """Говорит ответ DeepSeek через мост; при сбое сохраняет штатную озвучку Алисы."""
-    if send_bridge_phrase(answer):
-        return make_response(body, "", history, end_session, tts="sil <[100]>")
-    return make_response(body, answer, history, end_session)
-
-
 def deliver_job_part(body, job_key, job):
     """Выдаёт часть ответа и автоматически планирует чтение следующей."""
     schedule_next = False
@@ -1893,7 +1856,7 @@ def deliver_job_part(body, job_key, job):
             persist_job_maps()
             schedule_next = True
 
-    response = make_answer_response(body, answer, final_history) if final_history is not None else make_answer_response(body, answer)
+    response = make_response(body, answer, final_history) if final_history is not None else make_response(body, answer)
     if schedule_next:
         activate_tts_bridge_session()
         schedule_auto_next_part(
@@ -4944,7 +4907,7 @@ async def main(body: dict):
                     current_job = None
 
             if current_job is None:
-                return make_answer_response(body, answer)
+                return make_response(body, answer)
 
             parts = current_job.get("parts", [answer])
             if len(parts) > 1:
@@ -4960,7 +4923,7 @@ async def main(body: dict):
                 {"role": "user", "content": user_text[:400]},
                 {"role": "assistant", "content": answer[:400]},
             ]
-            return make_answer_response(body, answer, new_history)
+            return make_response(body, answer, new_history)
 
         raise RuntimeError("Background chat returned no answer")
 
