@@ -4857,7 +4857,7 @@ async def main(body: dict):
     # Обычный разговор: простые вопросы ждут до 3,35 секунды,
     # сложные быстро переходят в фоновую обработку.
     complex_question = is_complex_question(user_text)
-    wait_timeout = 0.35 if complex_question else 0.00
+    wait_timeout = 0.35 if complex_question else 0.1
     logger.info(
         "Chat question classified as %s; wait timeout %.2f seconds",
         "complex" if complex_question else "simple",
