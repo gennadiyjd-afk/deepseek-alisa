@@ -1,4 +1,4 @@
-fastapi>=0.142.3,<0.143
+fastapi
 uvicorn
 requests
 yandex-ai-studio-sdk
