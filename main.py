@@ -3737,7 +3737,7 @@ def yandex_search_sources(query, required_domain=""):
             yandex_query,
             format="xml",
             page=page_number,
-            timeout=25,
+            timeout=60,
         )
         if isinstance(raw_result, bytes):
             xml_text = raw_result.decode("utf-8", errors="replace")
