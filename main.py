@@ -655,7 +655,9 @@ def build_live_chat_messages(user_text, history, starting=False):
         " РЕЖИМ ЖИВОГО РАЗГОВОРА: веди естественную непрерывную беседу. "
         "Не приветствуй и не представляйся заново. Учитывай все предыдущие реплики. "
         "Отвечай живо и по существу, обычно в 2–4 предложениях. "
-        "Каждая реплика должна быть не длиннее 350 символов, включая пробелы. "
+        "Стремись уложить каждую реплику примерно в 350 символов, включая пробелы. "
+        "При необходимости можешь увеличить ответ до 400 символов, чтобы закончить мысль. "
+        "Не начинай новое предложение, если ответ уже достаточно полный. "
         "Не развивай длинные рассуждения, не составляй списки и не разбивай ответ на части. "
         "Если тема требует подробностей, дай короткую основную мысль и дождись уточняющего вопроса. "
         "Не упоминай технические команды, Redis, режим или устройство навыка. "
@@ -672,7 +674,7 @@ def build_live_chat_messages(user_text, history, starting=False):
     messages.append(current)
     return messages
 
-def limit_live_chat_answer(text, max_chars=350):
+def limit_live_chat_answer(text, max_chars=450):
     """Ограничивает реплику живого разговора одним коротким блоком."""
     text = str(text or "").strip()
     if len(text) <= max_chars:
@@ -699,8 +701,15 @@ def live_chat_in_background(
             previous_messages,
             starting=not previous_messages,
         )
-        answer = ask_ai(messages, timeout=60, max_tokens=300).strip()
-        answer = limit_live_chat_answer(answer, max_chars=350)
+        answer = ask_ai(
+            messages,
+            timeout=60,
+            max_tokens=700,
+            log_diagnostics=True,
+            retry_on_length=True,
+            retry_max_tokens=1400,
+        ).strip()
+        answer = limit_live_chat_answer(answer, max_chars=450)
         if not answer:
             raise RuntimeError("Empty live-chat answer")
 
@@ -735,6 +744,20 @@ def live_chat_in_background(
             ):
                 current.update(result)
                 prepare_job_parts(current, answer)
+
+                # Ответы «Живого разговора» тоже входят в общий список двух
+                # последних ответов, чтобы «Повтори ответ» не брал устаревшую
+                # запись от обычного режима.
+                answer_text = str(current.get("answer") or "").strip()
+                if answer_text:
+                    latest_answers[job_key] = {
+                        "answer": answer_text,
+                        "user_text": str(current.get("user_text") or ""),
+                        "history": current.get("history", [])[-4:],
+                        "updated_at": int(time.time()),
+                    }
+                    remember_completed_answer(job_key, current)
+
                 persist_job_maps()
                 should_deliver = bool(current.get("auto_delivery"))
             else:
@@ -804,9 +827,9 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_reading": True,
         
         "auto_wait_started_at": time.time(),
-        "auto_wait_initial_delay": 1,
-        "auto_wait_command_cooldown": 1,
-        "auto_delivery_retry_interval": 1,
+        "auto_wait_initial_delay": 0.01,
+        "auto_wait_command_cooldown": 0.01,
+        "auto_delivery_retry_interval": 0.01,
         "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
@@ -829,7 +852,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         previous_messages,
     )
 
-    wait_timeout = 0.3
+    wait_timeout = 0.00
 
     try:
         wrapped = asyncio.shield(asyncio.wrap_future(future))
@@ -1796,6 +1819,7 @@ def deliver_job_part(body, job_key, job):
         if (
             is_last
             and current.get("kind") != "live_chat"
+            and not current.get("suppress_closing_phrase")
             and not answer.rstrip().endswith("Чем я ещё могу помочь?")
         ):
             answer = answer.rstrip() + " Чем я ещё могу помочь?"
@@ -1820,10 +1844,11 @@ def deliver_job_part(body, job_key, job):
             original_text = current.get("user_text", "")
             original_history = current.get("history", [])
             complete_answer = current.get("answer", "")
-            final_history = original_history[-3:] + [
-                {"role": "user", "content": original_text[:400]},
-                {"role": "assistant", "content": complete_answer[:400]},
-            ]
+            if not current.get("suppress_closing_phrase"):
+                final_history = original_history[-3:] + [
+                    {"role": "user", "content": original_text[:400]},
+                    {"role": "assistant", "content": complete_answer[:400]},
+                ]
             persist_job_maps()
             schedule_final = True
         else:
@@ -3048,17 +3073,31 @@ def save_job_result(session_id, job_id, result):
         auto_deliver_ready_job(session_id, job_id)
 
 
-def ask_ai(messages, timeout=25, max_tokens=1000):
+def ask_ai(
+    messages,
+    timeout=25,
+    max_tokens=1000,
+    log_diagnostics=False,
+    retry_on_length=False,
+    retry_max_tokens=None,
+):
     """Запрашивает ответ у RouterAPI с одной повторной попыткой при сбое."""
     if not API_KEY:
         raise RuntimeError("ROUTER_API_KEY is missing")
 
     last_error = None
 
-    # Повторяем только временные сбои и ответы без текста.
+    # Повторяем временные сбои и ответы без текста.
+    # Для живого разговора дополнительно повторяем ответ, если провайдер
+    # явно сообщил, что генерация остановилась из-за лимита токенов.
     # История и результаты Tavily при этом не запрашиваются повторно.
     for attempt in range(2):
-        current_max_tokens = max_tokens if attempt == 0 else max(max_tokens * 2, 4000)
+        if attempt == 0:
+            current_max_tokens = max_tokens
+        elif retry_on_length and retry_max_tokens is not None:
+            current_max_tokens = int(retry_max_tokens)
+        else:
+            current_max_tokens = max(max_tokens * 2, 4000)
         current_timeout = timeout if attempt == 0 else max(timeout, 75)
 
         if attempt:
@@ -3132,6 +3171,35 @@ def ask_ai(messages, timeout=25, max_tokens=1000):
             answer = "\n".join(parts).strip()
 
         if answer:
+            finish_reason = str(choice.get("finish_reason") or "").lower()
+            if log_diagnostics:
+                usage = data.get("usage") or {}
+                logger.info(
+                    "LIVE_CHAT_DIAG: attempt=%s, finish_reason=%s, "
+                    "answer_chars=%s, max_tokens=%s, usage=%s",
+                    attempt + 1,
+                    finish_reason or None,
+                    len(answer),
+                    current_max_tokens,
+                    usage,
+                )
+
+            if retry_on_length and finish_reason == "length":
+                if attempt == 0:
+                    logger.warning(
+                        "RouterAPI truncated live-chat answer at token limit; "
+                        "retrying with max_tokens=%s",
+                        retry_max_tokens if retry_max_tokens is not None else max(max_tokens * 2, 4000),
+                    )
+                    continue
+                logger.error(
+                    "RouterAPI live-chat answer is still truncated after retry; "
+                    "discarding incomplete answer (max_tokens=%s, chars=%s)",
+                    current_max_tokens,
+                    len(answer),
+                )
+                raise RuntimeError("Live-chat answer truncated by token limit")
+
             if attempt:
                 logger.info("RouterAPI response recovered on retry")
             return answer
@@ -4427,6 +4495,10 @@ async def main(body: dict):
     # Новый job_id инвалидирует старые таймеры и отложенные команды.
     if is_repeat_answer_command(user_text):
         requested_answer_index = repeat_answer_index(user_text)
+        # Повтор внутри активного «Живого разговора» не должен добавлять
+        # стандартную завершающую фразу обычного режима ответов.
+        repeat_live_state = load_live_chat_state(job_key) or {}
+        repeat_during_live_chat = bool(repeat_live_state.get("active"))
         with jobs_lock:
             answer_records = completed_answers.get(job_key, [])
             if requested_answer_index == 1 and len(answer_records) > 1:
@@ -4496,6 +4568,7 @@ async def main(body: dict):
             "auto_next_generation": 0,
             "auto_next_thread_started": False,
             "last_part_playing": False,
+            "suppress_closing_phrase": repeat_during_live_chat,
         }
         with jobs_lock:
             prepare_job_parts(replay_job, replay_answer)
@@ -4784,7 +4857,7 @@ async def main(body: dict):
     # Обычный разговор: простые вопросы ждут до 3,35 секунды,
     # сложные быстро переходят в фоновую обработку.
     complex_question = is_complex_question(user_text)
-    wait_timeout = 0.35 if complex_question else 3.35
+    wait_timeout = 0.35 if complex_question else 0.1
     logger.info(
         "Chat question classified as %s; wait timeout %.2f seconds",
         "complex" if complex_question else "simple",
