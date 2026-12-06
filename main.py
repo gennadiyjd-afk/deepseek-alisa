@@ -7,7 +7,6 @@ import logging
 import threading
 import re
 import xml.etree.ElementTree as ET
-from html.parser import HTMLParser
 from html import escape as html_escape
 from urllib.parse import urlsplit, parse_qs
 import hmac
@@ -1515,7 +1514,7 @@ def is_joke_request(text):
     ))
 
 
-def split_answer_into_parts(answer, chunk_size=400, preserve_news_boundaries=False, hard_limit=False):
+def split_answer_into_parts(answer, chunk_size=400, preserve_news_boundaries=False):
     """Делит текст по предложениям и не склеивает соседние новостные публикации."""
     text = str(answer or "").strip()
     text = re.sub(
@@ -1554,7 +1553,6 @@ def split_answer_into_parts(answer, chunk_size=400, preserve_news_boundaries=Fal
                             section,
                             chunk_size=chunk_size,
                             preserve_news_boundaries=False,
-                            hard_limit=hard_limit,
                         )
                     )
             return separated_parts or [text]
@@ -1574,55 +1572,15 @@ def split_answer_into_parts(answer, chunk_size=400, preserve_news_boundaries=Fal
     if not sentences:
         return [text]
 
-    # Для Telegram нельзя оставлять очень длинное предложение единым блоком:
-    # навык озвучивает его целиком и Алиса может оборвать ответ по лимиту.
-    # В этом режиме сохраняем предложения, но при необходимости делим их
-    # по границам слов, не превышая размер голосового фрагмента.
-    if hard_limit:
-        bounded_sentences = []
-        for sentence in sentences:
-            if len(sentence) <= chunk_size:
-                bounded_sentences.append(sentence)
-                continue
-            words = re.findall(r"\S+", sentence)
-            current_piece = ""
-            for word in words:
-                candidate = (current_piece + " " + word).strip() if current_piece else word
-                if len(candidate) > chunk_size and current_piece:
-                    bounded_sentences.append(current_piece)
-                    current_piece = word
-                elif len(candidate) > chunk_size:
-                    # Защита от аномально длинного токена без пробелов.
-                    for offset in range(0, len(word), chunk_size):
-                        bounded_sentences.append(word[offset:offset + chunk_size])
-                    current_piece = ""
-                else:
-                    current_piece = candidate
-            if current_piece:
-                bounded_sentences.append(current_piece)
-        sentences = bounded_sentences
-
     parts = []
     current = ""
     for sentence in sentences:
         candidate = (current + " " + sentence).strip() if current else sentence
-        if hard_limit:
-            if len(candidate) > chunk_size and current:
-                parts.append(current)
-                current = sentence
-            elif len(candidate) > chunk_size:
-                # Защита: все предложения уже ограничены выше.
-                parts.append(sentence[:chunk_size])
-                current = sentence[chunk_size:]
-            else:
-                current = candidate
+        if len(candidate) >= chunk_size:
+            parts.append(candidate)
+            current = ""
         else:
-            # Для остальных ответов сохраняем прежнее поведение без изменений.
-            if len(candidate) >= chunk_size:
-                parts.append(candidate)
-                current = ""
-            else:
-                current = candidate
+            current = candidate
 
     if current:
         parts.append(current)
@@ -1637,15 +1595,9 @@ def prepare_job_parts(job, answer):
     is_live_chat = job.get("kind") == "live_chat"
     normalized_request = normalize_command(user_text)
 
-    telegram_news_request = (
-        not is_live_chat and is_telegram_channel_request(user_text)
-    )
-
     news_list_request = not is_live_chat and (
-        telegram_news_request or (
-            any(marker in normalized_request for marker in ("новост", "публикац", "стат", "материал"))
-            and any(marker in normalized_request for marker in ("перечисли", "список", "заголовок", "краткое содержание", "по каждой"))
-        )
+        any(marker in normalized_request for marker in ("новост", "публикац", "стат", "материал"))
+        and any(marker in normalized_request for marker in ("перечисли", "список", "заголовок", "краткое содержание", "по каждой"))
     )
 
     should_split = not is_live_chat and (
@@ -1660,7 +1612,6 @@ def prepare_job_parts(job, answer):
     
     if news_list_request:
         # Служебные метки используются только для разбора ответа.
-        # Для Telegram заголовки полностью исключаются из озвучивания.
         marker_pattern = re.compile(
             r"(?im)^\s*\[\[(NEWS_HEADLINE|NEWS_SUMMARY)\]\]\s*"
         )
@@ -1689,21 +1640,14 @@ def prepare_job_parts(job, answer):
                     marked_format_valid = False
                     break
 
-                if not telegram_news_request:
-                    headline_part_indexes.add(len(news_parts))
-                    news_parts.append(headline)
-                news_parts.extend(
-                    split_answer_into_parts(
-                        summary,
-                        chunk_size=350,
-                        hard_limit=telegram_news_request,
-                    )
-                )
-                clean_articles.append(summary if telegram_news_request else headline + "\n" + summary)
+                headline_part_indexes.add(len(news_parts))
+                news_parts.append(headline)
+                news_parts.extend(split_answer_into_parts(summary, chunk_size=350))
+                clean_articles.append(headline + "\n" + summary)
 
         if marked_format_valid and news_parts:
             parts = news_parts
-            # Сохраняем чистый текст без служебных меток и без заголовков Telegram.
+            # Сохраняем чистый текст без служебных меток.
             original_answer = "\n\n".join(clean_articles)
         else:
             # Удаляем любые оставшиеся служебные метки до передачи текста Алисе.
@@ -1724,48 +1668,36 @@ def prepare_job_parts(job, answer):
                 for paragraph_index in range(0, len(paragraphs), 2):
                     headline = paragraphs[paragraph_index]
                     summary = paragraphs[paragraph_index + 1]
-                    if not telegram_news_request:
-                        headline_part_indexes.add(len(news_parts))
-                        news_parts.append(headline)
-                    news_parts.extend(
-                        split_answer_into_parts(
-                            summary,
-                            chunk_size=350,
-                            hard_limit=telegram_news_request,
-                        )
-                    )
+                    headline_part_indexes.add(len(news_parts))
+                    news_parts.append(headline)
+                    news_parts.extend(split_answer_into_parts(summary, chunk_size=350))
                 if news_parts:
                     parts = news_parts
-                    if telegram_news_request:
-                        original_answer = "\n\n".join(paragraphs[i] for i in range(1, len(paragraphs), 2))
+                    original_answer = "\n\n".join(paragraphs)
             else:
                 parts = split_answer_into_parts(
                     original_answer,
                     chunk_size=350,
                     preserve_news_boundaries=True,
-                    hard_limit=telegram_news_request,
                 )
     elif should_split:
         parts = split_answer_into_parts(
             original_answer,
             chunk_size=350,
-            hard_limit=telegram_news_request,
         )
 
     # Последняя страховка: служебные маркеры никогда не должны попасть в TTS.
-    if telegram_news_request:
-        parts = [
-            re.sub(r"\[\[/?NEWS_[A-Z_]+\]\]", "", str(part), flags=re.IGNORECASE).strip()
-            for part in parts
-        ]
-        parts = [part for part in parts if part]
+    parts = [
+        re.sub(r"\[\[/?NEWS_[A-Z_]+\]\]", "", str(part), flags=re.IGNORECASE).strip()
+        for part in parts
+    ]
+    parts = [part for part in parts if part]
 
     # Отдельная нормализованная копия каждого фрагмента используется только
     # для оценки длительности. В ответ Алисе она не передаётся.
     timing_parts = [normalize_russian(part) for part in parts]
 
     # После заголовков новостей с сайтов выдерживаем ровно 1 секунду.
-    # Для Telegram заголовков нет, поэтому используется обычный расчёт интервала.
     part_delays = [None] * len(parts)
     for index in headline_part_indexes:
         if index < len(part_delays) - 1:
@@ -1867,31 +1799,6 @@ def deliver_job_part(body, job_key, job):
         schedule_final_part_cleanup(job_key, job.get("job_id"), timing_text)
     return response
 
-def is_stock_quote_request(text):
-    """Распознаёт запросы о биржевых ценах акций."""
-    normalized = normalize_command(text)
-    if any(word in normalized for word in (
-        "котиров", "тикер", "биржевую цену", "биржевая цена",
-    )):
-        return True
-    return bool(
-        re.search(r"(?:сколько\s+стоит|цен[аыуе]|стоимост[ьи]|курс)\s+.{0,35}акци", normalized)
-        or re.search(r"акци\w*\s+.{0,35}(?:цен[аыуе]|стоимост[ьи]|курс|котиров)", normalized)
-    )
-
-
-def is_currency_rate_request(text):
-    """Распознаёт запросы официального курса иностранных валют к рублю."""
-    normalized = normalize_command(text)
-    has_currency = bool(re.search(
-        r"\b(?:доллар\w*|usd|евро|eur|юан\w*|cny|фунт\w*|gbp)\b",
-        normalized,
-    ))
-    has_rate_intent = any(word in normalized for word in (
-        "курс", "сколько стоит", "стоимость", "цена", "котиров",
-    ))
-    return has_currency and has_rate_intent and not is_stock_quote_request(normalized)
-
 
 def is_weather_request(text):
     """Распознаёт самостоятельные вопросы о погоде и прогнозе."""
@@ -1909,25 +1816,11 @@ def is_weather_request(text):
     )
 
 
-def is_oil_request(text):
-    """Распознаёт запросы о котировках нефти Brent, WTI и Urals."""
-    normalized = str(text or "").lower().replace("ё", "е")
-    oil_names = (
-        "brent", "брент",
-        "wti", "даблъютиай", "дабл ю ти ай", "дабл-ю-ти-ай",
-        "urals", "уралс", "юралс", "юралз",
-        "нефть",
-    )
-    return any(name in normalized for name in oil_names)
 
 
 def needs_search(text):
     text = str(text or "").lower().replace("ё", "е").strip()
-    # Общий веб-поиск запускается при явном упоминании интернета
-    # либо по конструкции «на сайте»; название сайта определяет поисковик.
     explicit_internet = bool(re.search(r"\bинтернет(?:а|е|у|ом|ы)?\b", text))
-    # Учитываем разные голосовые формулировки и возможную потерю предлога:
-    # «найди/поищи/глянь/посмотри сайт», «... на сайте», «... с сайта».
     explicit_site_request = bool(
         re.search(r"\b(?:на|с|со|из)\s+сайт(?:е|а|у|ом)\b", text)
         or re.search(
@@ -1937,387 +1830,8 @@ def needs_search(text):
         )
         or re.search(r"\b(?:что\s+пишут|новости|информация)\b.{0,35}\bсайт(?:е|а|у|ом)?\b", text)
     )
-    return (
-        explicit_internet
-        or explicit_site_request
-        # Отдельные источники и специализированные запросы не являются
-        # общим веб-поиском и сохраняют прежние правила запуска.
-        or is_telegram_channel_request(text)
-        or is_stock_quote_request(text)
-        or is_currency_rate_request(text)
-        or is_weather_request(text)
-        or is_oil_request(text)
-    )
+    return explicit_internet or explicit_site_request or is_weather_request(text)
 
-
-def extract_stock_query(user_text):
-    """Оставляет в запросе название компании или биржевой тикер."""
-    query = str(user_text or "").strip()
-    query = re.sub(
-        r"(?i)\bнайди(?:\s+в\s+интернете)?\b|\b(?:посмотри|глянь)\s+в\s+интернете\b",
-        " ", query,
-    )
-    query = re.sub(
-        r"(?i)\b(последн\w*|предыдущ\w*|прошл\w*|историческ\w*|текущ\w*|актуальн\w*|свеж\w*|котиров\w*|"
-        r"акци\w*|бумаг\w*|стоимост\w*|цен\w*|курс\w*|биржев\w*|"
-        r"найди|покажи|скажи|какая|какие|сколько|стоит|сейчас|на сегодня|"
-        r"за сегодня|на данный момент)\b",
-        " ", query,
-    )
-    query = re.sub(r"[?!.:,;]+", " ", query)
-    return " ".join(query.split()).strip()
-
-
-def _moex_table_rows(payload, block_name):
-    block = payload.get(block_name, {}) if isinstance(payload, dict) else {}
-    columns = block.get("columns", [])
-    rows = block.get("data", [])
-    parsed = []
-    for values in rows:
-        if not isinstance(values, list):
-            continue
-        item = dict(zip(columns, values))
-        # ISS использует разный регистр названий полей в разных блоках.
-        for key, value in list(item.items()):
-            item.setdefault(str(key).lower(), value)
-            item.setdefault(str(key).upper(), value)
-        parsed.append(item)
-    return parsed
-
-
-def fetch_moex_stock_quote(company_query):
-    """Ищет российскую акцию и получает последнюю цену из MOEX ISS."""
-    headers = {"User-Agent": "Mozilla/5.0 DeepSeekAlice/1.0"}
-    terms = [company_query]
-    # Русская речь часто использует родительный падеж: «акции Газпрома».
-    if len(company_query) > 4 and company_query[-1:].lower() in ("а", "я", "ы", "и"):
-        terms.append(company_query[:-1])
-
-    for term in dict.fromkeys(t for t in terms if t):
-        search_response = requests.get(
-            "https://iss.moex.com/iss/securities.json",
-            params={"q": term, "iss.meta": "off"},
-            headers=headers,
-            timeout=12,
-        )
-        search_response.raise_for_status()
-        candidates = _moex_table_rows(search_response.json(), "securities")
-        if not candidates:
-            continue
-
-        # Основной режим торгов акциями на MOEX — TQBR.
-        candidates.sort(key=lambda item: (
-            0 if str(item.get("primary_boardid", "")).upper() == "TQBR" else 1,
-            0 if str(item.get("is_trading", "0")) in ("1", "True", "true") else 1,
-        ))
-
-        for candidate in candidates[:12]:
-            secid = str(candidate.get("secid") or "").strip().upper()
-            if not secid:
-                continue
-            quote_response = requests.get(
-                f"https://iss.moex.com/iss/engines/stock/markets/shares/securities/{secid}.json",
-                params={"iss.meta": "off", "iss.only": "securities,marketdata"},
-                headers=headers,
-                timeout=12,
-            )
-            if quote_response.status_code == 404:
-                continue
-            quote_response.raise_for_status()
-            payload = quote_response.json()
-            market_rows = _moex_table_rows(payload, "marketdata")
-            if not market_rows:
-                continue
-
-            market_rows.sort(key=lambda item: (
-                0 if str(item.get("BOARDID", "")).upper() == "TQBR" else 1,
-                0 if item.get("LAST") is not None else 1,
-            ))
-            market = market_rows[0]
-            price_key = next((key for key in (
-                "LAST", "LCURRENTPRICE", "MARKETPRICE", "PREVPRICE"
-            ) if market.get(key) not in (None, "", 0, "0")), None)
-            if not price_key:
-                continue
-
-            security_rows = _moex_table_rows(payload, "securities")
-            security = security_rows[0] if security_rows else candidate
-            price = float(market[price_key])
-            currency = str(security.get("CURRENCYID") or "RUB").upper()
-            # MOEX иногда возвращает исторический код SUR для российского рубля.
-            if currency in ("SUR", "RUR"):
-                currency = "RUB"
-            name = str(
-                security.get("SHORTNAME") or security.get("NAME")
-                or candidate.get("shortname") or candidate.get("name") or secid
-            )
-            date_value = (
-                market.get("LASTTRADEDATE") or market.get("PREVDATE")
-                or security.get("PREVDATE")
-            )
-            time_value = market.get("TIME") or market.get("UPDATETIME")
-            return {
-                "source": "Московская биржа",
-                "symbol": secid,
-                "name": name,
-                "price": price,
-                "currency": currency,
-                "date": str(date_value or ""),
-                "time": str(time_value or ""),
-                "price_type": {
-                    "LAST": "цена последней сделки",
-                    "LCURRENTPRICE": "текущая цена",
-                    "MARKETPRICE": "рыночная цена",
-                    "PREVPRICE": "цена закрытия предыдущей сессии",
-                }.get(price_key, "последняя доступная цена"),
-                "delayed": True,
-                "decimals": int(security.get("DECIMALS") or candidate.get("decimals") or 2),
-            }
-    return None
-
-
-def fetch_yahoo_stock_quote(company_query):
-    """Находит зарубежную акцию и получает цену через Yahoo Finance chart API."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
-        "Accept": "application/json",
-    }
-    search_response = requests.get(
-        "https://query1.finance.yahoo.com/v1/finance/search",
-        params={"q": company_query, "quotesCount": 12, "newsCount": 0},
-        headers=headers,
-        timeout=12,
-    )
-    search_response.raise_for_status()
-    quotes = search_response.json().get("quotes", [])
-    equities = [item for item in quotes if item.get("quoteType") == "EQUITY" and item.get("symbol")]
-    if not equities:
-        return None
-
-    query_norm = re.sub(r"[^a-zа-я0-9]", "", company_query.lower().replace("ё", "е"))
-    equities.sort(key=lambda item: (
-        0 if str(item.get("symbol", "")).lower() == company_query.lower() else 1,
-        0 if query_norm and query_norm in re.sub(r"[^a-zа-я0-9]", "", str(item.get("longname") or item.get("shortname") or "").lower().replace("ё", "е")) else 1,
-    ))
-
-    for match in equities[:5]:
-        symbol = str(match["symbol"])
-        chart_response = requests.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
-            params={"range": "5d", "interval": "1d", "includePrePost": "false"},
-            headers=headers,
-            timeout=12,
-        )
-        chart_response.raise_for_status()
-        chart = chart_response.json().get("chart", {})
-        results = chart.get("result") or []
-        if not results:
-            continue
-        meta = results[0].get("meta", {})
-        price = meta.get("regularMarketPrice")
-        if price is None:
-            continue
-
-        timestamp = meta.get("regularMarketTime")
-        quote_time = ""
-        if timestamp:
-            try:
-                zone_name = meta.get("exchangeTimezoneName")
-                tz = ZoneInfo(zone_name) if zone_name else timezone.utc
-                quote_time = datetime.fromtimestamp(int(timestamp), tz=tz).strftime("%d.%m.%Y, %H:%M")
-            except Exception:
-                quote_time = datetime.fromtimestamp(int(timestamp), tz=timezone.utc).strftime("%d.%m.%Y, %H:%M UTC")
-
-        return {
-            "source": "Yahoo Finance",
-            "symbol": symbol,
-            "name": str(meta.get("longName") or meta.get("shortName") or match.get("longname") or match.get("shortname") or symbol),
-            "price": float(price),
-            "currency": str(meta.get("currency") or "валюта не указана"),
-            "date": quote_time,
-            "time": "",
-            "price_type": "последняя доступная биржевая котировка",
-            "delayed": False,
-            "decimals": int(meta.get("priceHint") or 2),
-        }
-    return None
-
-
-def format_stock_quote(quote):
-    decimals = max(0, min(int(quote.get("decimals", 2)), 6))
-    price = f"{quote['price']:,.{decimals}f}".replace(",", " ").replace(".", ",")
-    currency_code = str(quote.get("currency") or "").upper()
-    if currency_code in ("SUR", "RUR"):
-        currency_code = "RUB"
-    currency_names = {"RUB": "рубля", "USD": "доллара США", "EUR": "евро", "GBP": "фунта стерлингов", "HKD": "гонконгских долларов", "CNY": "юаня"}
-    currency = currency_names.get(currency_code, currency_code or "валюта не указана")
-    answer = (
-        f"{quote['name']} ({quote['symbol']}): {quote['price_type']} — "
-        f"{price} {currency} за акцию."
-    )
-    quote_date = quote.get("date", "")
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", quote_date):
-        quote_date = datetime.strptime(quote_date, "%Y-%m-%d").strftime("%d.%m.%Y")
-    if quote_date and quote.get("time"):
-        answer += f" Дата и время последней сделки: {quote_date}, {quote['time']}."
-    elif quote_date:
-        answer += f" Дата котировки: {quote_date}."
-    elif quote.get("time"):
-        answer += f" Время последнего обновления: {quote['time']}."
-    else:
-        answer += " Точное время сделки источник не указал."
-    answer += f" Источник: {quote['source']}."
-    if quote.get("delayed"):
-        answer += " Бесплатные данные Московской биржи могут поступать с задержкой до 15 минут."
-    return answer
-
-
-def get_stock_quote_answer(user_text, history=None):
-    company_query = extract_stock_query(user_text)
-    if not company_query and history:
-        # Для уточнений вроде «найди предыдущие котировки» берём компанию
-        # из недавнего запроса пользователя, если она там явно названа.
-        for item in reversed(history[-4:]):
-            if isinstance(item, dict) and item.get("role") == "user":
-                previous_text = str(item.get("content", ""))
-                if is_stock_quote_request(previous_text):
-                    company_query = extract_stock_query(previous_text)
-                    if company_query:
-                        break
-    if not company_query:
-        return "Уточни, акции какой компании тебя интересуют."
-
-    # Кириллические названия в первую очередь ищем на Московской бирже.
-    is_cyrillic = bool(re.search(r"[а-яё]", company_query, flags=re.IGNORECASE))
-    providers = (fetch_moex_stock_quote, fetch_yahoo_stock_quote) if is_cyrillic else (fetch_yahoo_stock_quote, fetch_moex_stock_quote)
-    errors = []
-    for provider in providers:
-        try:
-            quote = provider(company_query)
-            if quote:
-                return format_stock_quote(quote)
-        except Exception as exc:
-            logger.warning("Stock quote provider %s failed: %s", provider.__name__, exc)
-            errors.append(provider.__name__)
-
-    return (
-        f"Не удалось надёжно найти биржевую котировку для «{company_query}». "
-        "Попробуй назвать тикер акции или уточнить биржу."
-    )
-
-
-def extract_currency_code(text):
-    normalized = normalize_command(text)
-    if re.search(r"\b(?:доллар\w*|usd)\b", normalized):
-        return "USD", "доллар США", "долларов США"
-    if re.search(r"\b(?:евро|eur)\b", normalized):
-        return "EUR", "евро", "евро"
-    if re.search(r"\b(?:юан\w*|cny)\b", normalized):
-        return "CNY", "юань", "юаней"
-    if re.search(r"\b(?:фунт\w*|gbp)\b", normalized):
-        return "GBP", "фунт стерлингов", "фунтов стерлингов"
-    return None, None, None
-
-
-def _parse_cbr_currency_xml(xml_content, currency_code):
-    """Извлекает курс валюты и дату, с которой он действует, из XML ЦБ РФ."""
-    root = ET.fromstring(xml_content)
-    effective_date_text = root.attrib.get("Date", "")
-    effective_date = (
-        datetime.strptime(effective_date_text, "%d.%m.%Y").date()
-        if effective_date_text else None
-    )
-
-    for item in root.findall("Valute"):
-        code = (item.findtext("CharCode") or "").strip().upper()
-        if code != currency_code.upper():
-            continue
-        nominal_text = (item.findtext("Nominal") or "1").strip()
-        value_text = (item.findtext("Value") or "").strip().replace(",", ".")
-        nominal = float(nominal_text)
-        value = float(value_text)
-        if nominal <= 0:
-            raise ValueError("Некорректный номинал валюты в ответе Банка России")
-        return {
-            "code": code,
-            "name": (item.findtext("Name") or code).strip(),
-            "value": value / nominal,
-            "nominal": nominal,
-            "date": effective_date.strftime("%d.%m.%Y") if effective_date else "",
-            "effective_date": effective_date,
-        }
-    raise LookupError(f"В ответе Банка России нет курса {currency_code}")
-
-
-def fetch_cbr_currency_rate(currency_code):
-    """Получает действующий сегодня и самый новый опубликованный курс ЦБ РФ.
-
-    Запрос с date_req возвращает курс на выбранную дату. Запрос без date_req,
-    согласно документации ЦБ РФ, возвращает последнюю зарегистрированную дату;
-    это позволяет заметить новый курс, опубликованный сегодня для действия завтра.
-    """
-    today_moscow = datetime.now(ZoneInfo("Europe/Moscow")).date()
-    headers = {"User-Agent": "Mozilla/5.0 DeepSeekAlice/1.0"}
-    url = "https://www.cbr.ru/scripts/XML_daily.asp"
-
-    current_response = requests.get(
-        url,
-        params={"date_req": today_moscow.strftime("%d/%m/%Y")},
-        headers=headers,
-        timeout=15,
-    )
-    current_response.raise_for_status()
-    current_rate = _parse_cbr_currency_xml(current_response.content, currency_code)
-
-    latest_response = requests.get(
-        url,
-        headers=headers,
-        timeout=15,
-    )
-    latest_response.raise_for_status()
-    latest_rate = _parse_cbr_currency_xml(latest_response.content, currency_code)
-
-    current_rate["today"] = today_moscow
-    current_rate["latest"] = latest_rate
-    return current_rate
-
-
-def get_currency_rate_answer(user_text):
-    code, currency_singular, currency_plural = extract_currency_code(user_text)
-    if not code:
-        return "Уточни, курс какой валюты тебя интересует."
-    try:
-        rate = fetch_cbr_currency_rate(code)
-        value = f"{rate['value']:,.4f}".replace(",", " ").replace(".", ",")
-        nominal = int(rate["nominal"])
-        nominal_phrase = f"за 1 {currency_singular}" if nominal == 1 else f"за {nominal} {currency_plural}"
-        answer = (
-            f"Официальный курс Банка России на сегодня: {value} рубля {nominal_phrase}."
-        )
-
-        latest = rate.get("latest") or {}
-        latest_date = latest.get("effective_date")
-        today = rate.get("today")
-        if latest_date and today and latest_date > today:
-            latest_value = f"{latest['value']:,.4f}".replace(",", " ").replace(".", ",")
-            latest_nominal = int(latest["nominal"])
-            latest_nominal_phrase = (
-                f"за 1 {currency_singular}" if latest_nominal == 1
-                else f"за {latest_nominal} {currency_plural}"
-            )
-            answer += (
-                f" Сегодня Банк России установил новый курс: {latest_value} рубля "
-                f"{latest_nominal_phrase}; он вступит в силу {latest_date.strftime('%d.%m.%Y')}."
-            )
-        elif rate.get("date"):
-            answer += f" Этот курс действует с {rate['date']}."
-        return answer
-    except Exception as exc:
-        logger.warning("CBR currency rate lookup failed for %s: %s", code, exc)
-        return (
-            f"Не удалось получить последний официальный курс {currency_singular} "
-            "с сайта Банка России. Попробуй повторить запрос немного позже."
-        )
 
 
 WEATHER_DEFAULT_LOCATION = {
@@ -3470,148 +2984,6 @@ def extract_requested_search_domain(user_text):
     return ""
 
 
-class _TelegramPublicChannelParser(HTMLParser):
-    """Извлекает текст и время отдельных публикаций из публичного preview Telegram."""
-    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-    BLOCK_TAGS = {"p", "div", "br", "li", "blockquote"}
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.posts = []
-        self.current = None
-        self.capture_depth = 0
-
-    def _finish_post(self):
-        if not self.current:
-            return
-        text = " ".join("".join(self.current["parts"]).replace("\xa0", " ").split())
-        if text:
-            self.posts.append({
-                "post_id": self.current.get("post_id", ""),
-                "date": self.current.get("date", ""),
-                "text": text,
-            })
-        self.current = None
-        self.capture_depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        classes = set(str(attrs.get("class", "")).split())
-        if "tgme_widget_message_wrap" in classes:
-            self._finish_post()
-            self.current = {
-                "post_id": str(attrs.get("data-post", "")),
-                "date": "",
-                "parts": [],
-            }
-
-        if self.current and tag == "time" and attrs.get("datetime"):
-            self.current["date"] = str(attrs["datetime"])
-
-        if self.current and "tgme_widget_message_text" in classes:
-            self.capture_depth = 1
-            return
-
-        if self.capture_depth:
-            if tag in self.BLOCK_TAGS:
-                self.current["parts"].append(" ")
-            if tag not in self.VOID_TAGS:
-                self.capture_depth += 1
-
-    def handle_startendtag(self, tag, attrs):
-        self.handle_starttag(tag, attrs)
-        if tag not in self.VOID_TAGS:
-            self.handle_endtag(tag)
-
-    def handle_endtag(self, tag):
-        if self.capture_depth:
-            self.capture_depth -= 1
-            if self.capture_depth == 0 and self.current:
-                self.current["parts"].append(" ")
-
-    def handle_data(self, data):
-        if self.current and self.capture_depth:
-            self.current["parts"].append(data)
-
-    def close(self):
-        super().close()
-        self._finish_post()
-
-
-def is_telegram_channel_request(text):
-    """Распознаёт запрос именно к каналу «Раньше всех. Ну почти.»."""
-    normalized = normalize_command(text).replace("ё", "е")
-    # Общие слова «Телеграм» или «телеграм-канал» сами по себе
-    # не должны переключать поиск на этот конкретный источник.
-    return (
-        "bbbreaking" in normalized
-        or "раньше всех" in normalized
-    )
-
-
-def telegram_channel_search_sources(limit=20):
-    """Получает последние публикации публичного канала @bbbreaking без авторизации."""
-    channel_url = "https://t.me/s/bbbreaking"
-    response = requests.get(
-        channel_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; DeepSeekAlisaNews/1.0)",
-            "Accept": "text/html,application/xhtml+xml",
-        },
-        timeout=(7, 20),
-    )
-    response.raise_for_status()
-
-    parser = _TelegramPublicChannelParser()
-    parser.feed(response.text)
-    parser.close()
-
-    posts = parser.posts
-    if not posts:
-        raise RuntimeError("Telegram public preview returned no readable channel posts")
-
-    def date_key(item):
-        raw = str(item.get("date") or "")
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.timestamp()
-        except Exception:
-            return 0.0
-
-    # Сортируем по времени, удаляем дубли и оставляем последние публикации.
-    posts.sort(key=date_key, reverse=True)
-    unique_posts = []
-    seen = set()
-    for post in posts:
-        key = post.get("post_id") or post.get("text", "")[:300]
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        unique_posts.append(post)
-        if len(unique_posts) >= max(1, int(limit)):
-            break
-
-    sources = []
-    for index, post in enumerate(unique_posts, start=1):
-        post_id = str(post.get("post_id") or "").rsplit("/", 1)[-1]
-        post_url = f"https://t.me/bbbreaking/{post_id}" if post_id.isdigit() else channel_url
-        source_lines = [
-            "ОТДЕЛЬНАЯ ПУБЛИКАЦИЯ ПУБЛИЧНОГО TELEGRAM-КАНАЛА «РАНЬШЕ ВСЕХ. НУ ПОЧТИ.»",
-            f"Позиция после сортировки по времени: {index}",
-            "Дата публикации (только для внутренней хронологии): " + (post.get("date") or "не указана"),
-            "URL: " + post_url,
-            "Текст публикации: " + str(post.get("text") or "")[:4500],
-        ]
-        sources.append("\n".join(source_lines))
-
-    logger.info(
-        "Telegram @bbbreaking completed; parsed_posts=%s; returned_posts=%s",
-        len(posts), len(sources),
-    )
-    return sources
-
 
 def _normalize_result_domain(domain, url=""):
     """Возвращает hostname без www и завершающей точки."""
@@ -3846,20 +3218,19 @@ def yandex_search_sources(query, required_domain=""):
     return sources
 
 
-def tavily_search_sources(query, search_topic, is_finance):
-    """Резервный поиск через Tavily; вызывается только при сбое Яндекса."""
+def tavily_search_sources(query, search_topic):
+    """Резервный общий поиск через Tavily; вызывается только при сбое Яндекса."""
     if not TAVILY_KEY:
         raise RuntimeError("TAVILY_API_KEY is missing; Yandex Search API also failed")
 
     search_payload = {
         "query": query,
-        "search_depth": "advanced" if is_finance else "fast",
+        "search_depth": "fast",
         "max_results": 5,
         "topic": search_topic,
         "include_published_date": True,
+        "days": 7,
     }
-    if not is_finance:
-        search_payload["days"] = 7
 
     started = time.perf_counter()
     response = requests.post(
@@ -3916,156 +3287,44 @@ def search_and_answer(session_id, job_id, user_text, history):
             logger.info("Dedicated Open-Meteo weather lookup completed")
             return {"status": "ready", "answer": answer}
 
-        if is_currency_rate_request(user_text):
-            logger.info("Dedicated CBR currency rate lookup started")
-            answer = get_currency_rate_answer(user_text)
-            save_job_result(session_id, job_id, {
-                "status": "ready",
-                "answer": answer,
-            })
-            logger.info("Dedicated CBR currency rate lookup completed")
-            return {"status": "ready", "answer": answer}
-
-        if is_stock_quote_request(user_text):
-            logger.info("Dedicated stock quote lookup started")
-            answer = get_stock_quote_answer(user_text, history)
-            save_job_result(session_id, job_id, {
-                "status": "ready",
-                "answer": answer,
-            })
-            logger.info("Dedicated stock quote lookup completed")
-            return {"status": "ready", "answer": answer}
-
         today = datetime.now().astimezone().strftime("%d.%m.%Y")
-        lower_text = user_text.lower()
-
-        oil_words = (
-            "нефть", "brent", "брент", "wti",
-            "даблъютиай", "дабл ю ти ай", "дабл-ю-ти-ай",
-            "urals", "уралс", "юралс", "юралз",
-            "марки бренд", "марки brent", "марки брент",
+        search_topic = "news"
+        search_query = (
+            f"{user_text} актуальная информация и последние сведения на {today}"
         )
-        is_oil = any(word in lower_text for word in oil_words)
-
-        finance_words = (
-            "нефть", "brent", "брент", "wti",
-            "даблъютиай", "дабл ю ти ай", "дабл-ю-ти-ай",
-            "urals", "уралс", "юралс", "юралз",
-            "золото", "курс", "доллар", "евро", "рубль",
-            "акции", "котировк", "бирж", "биткоин",
-            "криптовалют", "стоимость", "цена", "газ",
-        )
-        is_finance = any(word in lower_text for word in finance_words)
-
-        if is_oil:
-            search_topic = "finance"
-            is_wti = any(name in lower_text for name in (
-                "wti", "даблъютиай", "дабл ю ти ай", "дабл-ю-ти-ай",
-            ))
-            is_urals = any(name in lower_text for name in (
-                "urals", "уралс", "юралс", "юралз",
-            ))
-
-            if is_urals:
-                benchmark = "Urals"
-                search_query = (
-                    f"Urals crude oil latest price assessment today {today}. "
-                    f"Find the latest available Urals export blend price in "
-                    f"USD per barrel, the assessment/quotation date and time, "
-                    f"geographical basis and source. Prefer reputable price "
-                    f"reporting agencies and financial sources such as "
-                    f"Argus, S&P Global Commodity Insights (Platts), Reuters "
-                    f"and other established market data providers. "
-                    f"Distinguish Urals price assessments from Brent or WTI "
-                    f"futures and do not invent an exchange contract month. "
-                    f"Russian query: {user_text}. "
-                    f"Do not present an old article or historical quote as current."
-                )
-            else:
-                benchmark = "WTI" if is_wti else "Brent"
-                exchange_contract = (
-                    "NYMEX WTI crude oil futures, front-month contract"
-                    if is_wti else
-                    "ICE Brent crude oil futures, front-month contract"
-                )
-                search_query = (
-                    f"{benchmark} crude oil latest market quote today {today}. "
-                    f"Find the actual quoted price for {exchange_contract}, "
-                    f"contract delivery month, USD per barrel, exact quote "
-                    f"date and time or last update timestamp. Prefer official "
-                    f"exchange quote pages and reputable financial news such "
-                    f"as ICE, CME, Reuters and major market data providers. "
-                    f"Distinguish the futures contract from the general spot "
-                    f"benchmark. Russian query: {user_text}. "
-                    f"Do not present an old article or historical quote as current."
-                )
-        elif is_finance:
-            search_topic = "finance"
-            search_query = (
-                f"{user_text}. Актуальная цена или последняя котировка "
-                f"на {today}; укажи дату и время обновления данных."
-            )
-        else:
-            search_topic = "news"
-            search_query = (
-                f"{user_text} самые свежие новости "
-                f"и последние события на {today}"
-            )
 
         # Явно указанный сайт становится жёстким ограничением поиска.
         # В таком режиме не переключаемся на общий резервный поиск Tavily,
         # чтобы не подменить результаты материалами с других доменов.
         required_domain = extract_requested_search_domain(user_text)
-        telegram_channel_request = is_telegram_channel_request(user_text)
         if required_domain:
             logger.info("User requested source domain: %s", required_domain)
 
-        # Telegram-канал — отдельный источник. Все сайты, включая Ленту,
-        # работают через единый Yandex Search API без отдельной RSS-ветки.
         try:
-            if telegram_channel_request:
-                sources = telegram_channel_search_sources(limit=20)
-                logger.info("Primary news source: Telegram @bbbreaking public channel")
-            else:
-                sources = yandex_search_sources(search_query, required_domain)
-                logger.info("Primary search provider: Yandex Search API")
+            sources = yandex_search_sources(search_query, required_domain)
+            logger.info("Primary search provider: Yandex Search API")
         except Exception as search_error:
             logger.warning(
                 "News source failed%s: %s: %s",
-                " for Telegram @bbbreaking" if telegram_channel_request else (
-                    f" for required domain {required_domain}" if required_domain else ""
-                ),
+                f" for required domain {required_domain}" if required_domain else "",
                 type(search_error).__name__,
                 str(search_error)[:500],
             )
-            if required_domain or telegram_channel_request:
-                if telegram_channel_request:
-                    failure_text = (
-                        "Не удалось получить публикации из публичного Telegram-канала "
-                        "«Раньше всех. Ну почти.». Попробуй повторить запрос немного позже."
-                    )
-                else:
-                    failure_text = (
-                        f"Не удалось получить подтверждённые результаты поиска "
-                        f"с сайта {required_domain}. Я не буду подменять их материалами "
-                        f"с других сайтов. Попробуй повторить запрос немного позже."
-                    )
+            if required_domain:
+                failure_text = (
+                    f"Не удалось получить подтверждённые результаты поиска "
+                    f"с сайта {required_domain}. Я не буду подменять их материалами "
+                    f"с других сайтов. Попробуй повторить запрос немного позже."
+                )
                 result = {"status": "ready", "answer": failure_text}
                 save_job_result(session_id, job_id, result)
                 logger.info("Restricted-source search finished without cross-source fallback")
                 return result
-            sources = tavily_search_sources(
-                search_query,
-                search_topic,
-                is_finance,
-            )
+            sources = tavily_search_sources(search_query, search_topic)
             logger.info("Fallback search provider: Tavily")
 
         detailed_search = is_detailed_search_request(user_text)
-        # Любой явный запрос к согласованному Telegram-каналу — это
-        # отдельная лента последних публикаций, даже если пользователь
-        # не произнёс слова «список» или «перечисли».
-        news_list_request = telegram_channel_request or (
+        news_list_request = (
             detailed_search and any(
                 marker in normalize_command(user_text)
                 for marker in ("новост", "публикац", "стат", "материал")
@@ -4136,27 +3395,6 @@ def search_and_answer(session_id, job_id, user_text, history):
                     "Не называй себя ChatGPT или OpenAI. "
                     "Используй найденные материалы для ответа. "
                     "Не выдумывай факты. "
-                    "Если вопрос касается цены или котировки, обязательно "
-                    "различай дату публикации статьи и дату/время самой "
-                    "котировки: это не одно и то же. Дату и время котировки "
-                    "называй только тогда, когда они прямо подтверждены "
-                    "текстом найденного источника. "
-                    "Не выдавай старую котировку за текущую. "
-                    "Для нефти Brent, WTI и Urals указывай цену за баррель и валюту. "
-                    "Если источник указывает месяц поставки фьючерса, "
-                    "назови этот контрактный месяц. Не называй цену "
-                    "конкретного фьючерсного контракта просто спотовой "
-                    "ценой Brent или WTI. Если контрактный месяц не указан, "
-                    "не придумывай его. "
-                    "Для нефтяных котировок укажи название источника "
-                    "(например, ICE, CME, Reuters или название площадки), "
-                    "если оно видно в найденных материалах. "
-                    "Ищи биржевую котировку или последнюю цену закрытия, "
-                    "а не обзорные статьи. Если дата или время самой "
-                    "котировки не подтверждены, прямо скажи об этом; "
-                    "не подменяй их датой публикации статьи. "
-                    "Если актуальная цена не найдена, прямо сообщи об этом. "
-                    "Если биржа закрыта, укажи последнюю доступную цену закрытия. "
                     "Обязательно сверяй даты публикаций с сегодняшней датой. "
                     "Дата выполнения поиска не является датой публикации. "
                     "Если дата публикации в поисковых сведениях отсутствует, "
@@ -4165,8 +3403,7 @@ def search_and_answer(session_id, job_id, user_text, history):
                     "что это дата изменения. Если нет ни даты публикации, ни даты "
                     "изменения, прямо скажи, что дата не указана; никогда не "
                     "подставляй сегодняшнюю дату. Это правило относится только "
-                    "к дате материала и не позволяет подменять ею дату события "
-                    "или дату/время котировки. "
+                    "к дате материала и не позволяет подменять ею дату события. "
                     "Не называй событие сегодняшним, если оно произошло "
                     "раньше. Не выдавай старые новости за новые. "
                     "Если публикация старше нескольких дней, "
@@ -4174,27 +3411,7 @@ def search_and_answer(session_id, job_id, user_text, history):
                     "Не утверждай, что событие произошло, если источники "
                     "этого не подтверждают. "
                     "Отдавай предпочтение самым свежим материалам. "
-                    "Если источники показывают разные цены, не выбирай "
-                    "произвольно одну. Кратко объясни возможную причину: "
-                    "разное время обновления, разные контрактные месяцы, "
-                    "биржа или тип цены. Если причина не ясна, так и скажи "
-                    "и приведи обе цифры с названиями источников. "
                     "Учитывай все найденные материалы, а не только первые. "
-                    + (
-                        "Источники взяты из публичного Telegram-канала «Раньше всех. Ну почти.». "
-                        "Пользователь запросил новостную ленту: выдай до десяти последних "
-                        "самостоятельных новостей из переданных публикаций, начиная с самой свежей. "
-                        "Если доступно не меньше десяти содержательных новостей, выдай десять. "
-                        "Каждую новость оформи отдельной парой блоков NEWS_HEADLINE и NEWS_SUMMARY. "
-                        "Содержание каждой новости — примерно 200–300 символов. "
-                        "Не объединяй разные публикации и не повторяй одно событие дважды. "
-                        "Если несколько сообщений посвящены одному событию, оставь наиболее "
-                        "свежую и содержательную публикацию. Пропускай рекламу, служебные "
-                        "сообщения и публикации, из которых нельзя выделить новостное событие. "
-                        "Сохраняй хронологию от новых публикаций к более ранним. "
-                        "Не произноси время публикации и не называй его временем самого события. "
-                        if telegram_channel_request else ""
-                    )
                     + search_length_instruction + " "
                     "Не произноси URL, адреса сайтов и ссылки. "
                     "Не предлагай пользователю источники и не спрашивай, "
