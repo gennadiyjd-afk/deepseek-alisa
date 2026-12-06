@@ -84,9 +84,9 @@ LIVE_CHAT_LOCK = threading.RLock()
 TTS_BRIDGE_URL = os.getenv("TTS_BRIDGE_URL", "").rstrip("/")
 TTS_BRIDGE_SECRET = os.getenv("TTS_BRIDGE_SECRET", "")
 AUTO_WAIT_COMMAND = "Алиса, я жду"
-AUTO_WAIT_INITIAL_DELAY = 7
-AUTO_WAIT_REPEAT_INTERVAL = 10
-AUTO_WAIT_COMMAND_COOLDOWN = 15
+AUTO_WAIT_INITIAL_DELAY = 5
+AUTO_WAIT_POLL_INTERVAL = 0.5
+AUTO_WAIT_COMMAND_COOLDOWN = 0.5
 
 
 def wake_tts_bridge_on_skill_launch():
@@ -180,6 +180,18 @@ def send_bridge_wait_command(job_key, job_id):
         if current.get("status") == "ready" and int(current.get("part_index", 0)) > 0:
             return False
 
+        # Для одной задачи отправляем не более одной команды ожидания и
+        # одной команды получения готового ответа. Короткая защита 0,5 с
+        # предотвращает одновременные вызовы из monitor и auto-deliver.
+        is_ready = current.get("status") == "ready"
+        sent_flag = (
+            "auto_wait_ready_command_sent"
+            if is_ready
+            else "auto_wait_pending_command_sent"
+        )
+        if current.get(sent_flag):
+            return False
+
         last_sent = float(current.get("auto_wait_last_sent_at", 0) or 0)
         cooldown = float(
             current.get("auto_wait_command_cooldown", AUTO_WAIT_COMMAND_COOLDOWN)
@@ -187,6 +199,7 @@ def send_bridge_wait_command(job_key, job_id):
         if now - last_sent < cooldown:
             return False
 
+        current[sent_flag] = True
         current["auto_wait_last_sent_at"] = now
         persist_job_maps()
 
@@ -207,21 +220,53 @@ def send_bridge_wait_command(job_key, job_id):
             if current and current.get("job_id") == job_id:
                 if current.get("auto_wait_last_sent_at") == now:
                     current["auto_wait_last_sent_at"] = 0
+                    current["auto_wait_pending_command_sent"] = False
+                    current["auto_wait_ready_command_sent"] = False
                     persist_job_maps()
         return False
 
 
 def monitor_delayed_job(job_key, job_id):
-    """Запускает проверку навыка после индивидуальной задержки задачи."""
+    """Через заданную паузу запрашивает ожидание, затем проверяет готовность локально."""
     def run():
         with jobs_lock:
             current = search_jobs.get(job_key)
             if not current or current.get("job_id") != job_id:
                 return
+            started_at = float(
+                current.get("auto_wait_started_at", time.time()) or time.time()
+            )
             initial_delay = float(
                 current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
             )
-        time.sleep(max(0, initial_delay))        
+        first_command_at = started_at + initial_delay
+        time.sleep(max(0, first_command_at - time.time()))
+
+        # Первая команда отправляется только один раз: если ответ ещё pending,
+        # Алиса произнесёт уведомление «Ответ ещё готовится».
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if (
+                not current
+                or current.get("job_id") != job_id
+                or not current.get("auto_delivery")
+            ):
+                return
+            status = current.get("status")
+            part_index = int(current.get("part_index", 0))
+
+        if status == "ready":
+            if part_index == 0:
+                send_bridge_wait_command(job_key, job_id)
+            return
+        if status != "pending":
+            return
+
+        send_bridge_wait_command(job_key, job_id)
+
+        # После первой команды даём Алисе 0,5 секунды на обработку,
+        # затем проверяем внутреннее состояние задачи каждые 0,5 секунды.
+        time.sleep(AUTO_WAIT_POLL_INTERVAL)
         while True:
             with jobs_lock:
                 current = search_jobs.get(job_key)
@@ -241,8 +286,7 @@ def monitor_delayed_job(job_key, job_id):
             if status != "pending":
                 return
 
-            send_bridge_wait_command(job_key, job_id)
-            time.sleep(AUTO_WAIT_REPEAT_INTERVAL)
+            time.sleep(AUTO_WAIT_POLL_INTERVAL)
 
     threading.Thread(
         target=run,
@@ -252,7 +296,7 @@ def monitor_delayed_job(job_key, job_id):
 
 
 def auto_deliver_ready_job(job_key, job_id):
-    """Когда фоновый ответ готов, вызывает навык через text_action."""
+    """Когда фоновый ответ готов, вызывает навык через text_action с короткими повторами при сбое."""
     with jobs_lock:
         current = search_jobs.get(job_key)
         if (
@@ -276,15 +320,32 @@ def auto_deliver_ready_job(job_key, job_id):
                 current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
             )
             retry_interval = float(
-                current.get("auto_delivery_retry_interval", 5)
+                current.get("auto_delivery_retry_interval", AUTO_WAIT_POLL_INTERVAL)
             )
         first_command_at = started_at + initial_delay
-        
-        
+
         time.sleep(max(0, first_command_at - time.time()))
 
-        # Если в это время уже была отправлена команда ожидания, ждём окончания
-        # короткого интервала защиты от повторного запроса следующей части.
+        # Если уже прозвучала первая команда ожидания, выдерживаем после неё
+        # согласованные 0,5 секунды, прежде чем запрашивать готовый ответ.
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if not current or current.get("job_id") != job_id:
+                return
+            pending_command_sent = bool(
+                current.get("auto_wait_pending_command_sent")
+            )
+            pending_command_at = float(
+                current.get("auto_wait_last_sent_at", 0) or 0
+            )
+        ready_command_not_before = (
+            max(first_command_at, pending_command_at + AUTO_WAIT_POLL_INTERVAL)
+            if pending_command_sent
+            else first_command_at
+        )
+        time.sleep(max(0, ready_command_not_before - time.time()))
+
+        # Короткие повторы нужны только на случай временного сбоя отправки команды.
         for attempt in range(6):
             with jobs_lock:
                 current = search_jobs.get(job_key)
@@ -294,6 +355,7 @@ def auto_deliver_ready_job(job_key, job_id):
                     or not current.get("auto_delivery")
                     or current.get("status") != "ready"
                     or int(current.get("part_index", 0)) > 0
+                    or current.get("auto_wait_ready_command_sent")
                 ):
                     return
             if send_bridge_wait_command(job_key, job_id):
@@ -826,9 +888,9 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_reading": True,
         
         "auto_wait_started_at": time.time(),
-        "auto_wait_initial_delay": 0.01,
-        "auto_wait_command_cooldown": 0.01,
-        "auto_delivery_retry_interval": 0.01,
+        "auto_wait_initial_delay": AUTO_WAIT_INITIAL_DELAY,
+        "auto_wait_command_cooldown": AUTO_WAIT_COMMAND_COOLDOWN,
+        "auto_delivery_retry_interval": AUTO_WAIT_POLL_INTERVAL,
         "auto_wait_last_sent_at": 0,      
         "auto_reading_paused": False,
         "auto_next_generation": 0,
@@ -884,7 +946,6 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
             current = search_jobs.get(job_key)
             if current and current.get("job_id") == job_id:
                 current["auto_delivery"] = True
-                current["auto_wait_started_at"] = time.time()
                 current["auto_wait_last_sent_at"] = 0
                 persist_job_maps()
 
@@ -3950,10 +4011,10 @@ async def main(body: dict):
     # Готовый ответ выдаём по команде ожидания, а после паузы — по команде продолжения.
     if job and job.get("status") == "ready":
         if retrieval_command:
-            if continue_command or repair_continue_command:
-                with jobs_lock:
-                    current = search_jobs.get(job_key)
-                    if current and current.get("job_id") == job.get("job_id"):
+            with jobs_lock:
+                current = search_jobs.get(job_key)
+                if current and current.get("job_id") == job.get("job_id"):
+                    if continue_command or repair_continue_command:
                         was_paused = bool(current.get("auto_reading_paused"))
                         if not was_paused and current.get("auto_reading"):
                             # Команда пришла после штатного завершения фрагмента:
@@ -3966,7 +4027,16 @@ async def main(body: dict):
                             )
                         current["auto_reading_paused"] = False
                         current["auto_reading"] = True
-                        persist_job_maps()
+
+                    # Если команда ожидания пришла уже после готовности,
+                    # этот же webhook сразу выдаёт ответ; повторный вызов
+                    # моста тогда не нужен.
+                    if (
+                        current.get("auto_delivery")
+                        and int(current.get("part_index", 0)) == 0
+                    ):
+                        current["auto_wait_ready_command_sent"] = True
+                    persist_job_maps()
             return deliver_job_part(body, job_key, job)
 
         # Короткая посторонняя реплика может быть ошибкой ввода/распознавания.
@@ -4045,7 +4115,7 @@ async def main(body: dict):
                 "auto_reading": True,
                 
                 "auto_wait_started_at": time.time(),
-                "auto_wait_initial_delay": 1,
+                "auto_wait_initial_delay": AUTO_WAIT_INITIAL_DELAY,
                 "auto_wait_last_sent_at": 0,
                 
                 
@@ -4092,6 +4162,8 @@ async def main(body: dict):
             "part_index": 0,
             "current_part_index": 0,
             "resume_part_index": 0,
+            "auto_wait_started_at": time.time(),
+            "auto_wait_initial_delay": AUTO_WAIT_INITIAL_DELAY,
             "user_text": user_text,
             "history": history[-4:],
         }
@@ -4151,7 +4223,6 @@ async def main(body: dict):
                 current["pending_notice_sent"] = True
                 current["auto_delivery"] = True
                 current["auto_reading"] = True
-                current["auto_wait_started_at"] = time.time()
                 current["auto_wait_last_sent_at"] = 0
                 result_already_ready = current.get("status") == "ready"
                 persist_job_maps()
