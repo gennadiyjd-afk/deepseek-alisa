@@ -888,7 +888,9 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_reading": True,
         
         "auto_wait_started_at": time.time(),
-        "auto_wait_initial_delay": AUTO_WAIT_INITIAL_DELAY,
+        # В живом разговоре не ждём общий четырёхсекундный интервал:
+        # доставляем ответ сразу после готовности фоновой задачи.
+        "auto_wait_initial_delay": 0.0,
         "auto_wait_command_cooldown": AUTO_WAIT_COMMAND_COOLDOWN,
         "auto_delivery_retry_interval": AUTO_WAIT_POLL_INTERVAL,
         "auto_wait_last_sent_at": 0,      
@@ -942,14 +944,22 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         )
 
     except asyncio.TimeoutError:
+        result_already_ready = False
         with jobs_lock:
             current = search_jobs.get(job_key)
             if current and current.get("job_id") == job_id:
                 current["auto_delivery"] = True
                 current["auto_wait_last_sent_at"] = 0
+                result_already_ready = current.get("status") == "ready"
                 persist_job_maps()
 
-        monitor_delayed_job(job_key, job_id)
+        # Не запускаем monitor_delayed_job: он сначала ждёт общий интервал,
+        # а затем может отправить промежуточную команду ожидания. В живом
+        # разговоре ответ запрашивается у навыка только после фактической
+        # готовности. Проверка result_already_ready закрывает гонку, когда
+        # фоновая задача завершилась прямо перед включением auto_delivery.
+        if result_already_ready:
+            auto_deliver_ready_job(job_key, job_id)
         return make_response(body, "", tts="sil <[100]>")
 
     except Exception:
