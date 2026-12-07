@@ -14,10 +14,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Header
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-app = FastAPI(
-    title="Yandex Alice TTS test",
-    telemetry={"tracing": False, "metrics": False, "logs": False},
-)
+app = FastAPI(title="Yandex Alice TTS test")
 security = HTTPBasic()
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("alice_tts_test")
@@ -740,6 +737,8 @@ def bridge_say(
 def send_voice_command(text: str, require_active_bridge: bool = False, diag_id: str = ""):
     """Отправляет Quasar text_action; автоматические команды закрываются при выходе."""
     diag_id = str(diag_id or "manual")[:32]
+    command_started = time.perf_counter()
+    log.info("DIAG command[%s] bridge processing BEGIN at=%.3f active_required=%s", diag_id, time.time(), require_active_bridge)
     log.info("DIAG command[%s] waiting bridge _guard active_required=%s", diag_id, require_active_bridge)
     # Держим блокировку до завершения HTTP-запроса: stop дождётся уже начатой
     # команды, затем поставит воспроизведение на паузу. После stop новые команды
@@ -759,7 +758,8 @@ def send_voice_command(text: str, require_active_bridge: bool = False, diag_id: 
             raise HTTPException(409, "Личная станция не определена")
         device_id = str(devices[0]["id"])
         try:
-            log.info("DIAG command[%s] Quasar text_action POST BEGIN", diag_id)
+            quasar_started = time.perf_counter()
+            log.info("DIAG command[%s] Quasar text_action POST BEGIN at=%.3f", diag_id, time.time())
             response = session.post(
                 f"{QUASAR_API}/user/devices/{device_id}/actions",
                 json={"actions": [{
@@ -769,9 +769,9 @@ def send_voice_command(text: str, require_active_bridge: bool = False, diag_id: 
                 headers={"x-csrf-token": csrf},
                 timeout=20,
             )
-            log.info("DIAG command[%s] Quasar text_action POST END http=%s", diag_id, response.status_code)
+            log.info("DIAG command[%s] Quasar text_action POST END at=%.3f http=%s duration=%.3fs", diag_id, time.time(), response.status_code, time.perf_counter() - quasar_started)
             response_json(response, "Отправка текстовой команды")
-            log.info("DIAG command[%s] accepted by Quasar; _guard released on return", diag_id)
+            log.info("DIAG command[%s] accepted by Quasar; total_bridge_duration=%.3fs; _guard released on return", diag_id, time.perf_counter() - command_started)
             return {"ok": True, "message": "Текстовая команда отправлена на личную станцию"}
         except HTTPException:
             raise
@@ -810,21 +810,30 @@ def bridge_command(
         raise HTTPException(400, "Пустой текст команды")
     if len(text) > 500:
         raise HTTPException(400, "Максимальная длина команды — 500 символов")
-    log.info("DIAG bridge command[%s] endpoint received", diag_id or "no-id")
+    log.info("DIAG bridge command[%s] endpoint received at=%.3f", diag_id or "no-id", time.time())
     return send_voice_command(text, require_active_bridge=True, diag_id=diag_id)
 
 
 
 @app.post("/api/bridge/session/start")
-def bridge_session_start(x_bridge_secret: str = Header(default="")):
+def bridge_session_start(
+    x_bridge_secret: str = Header(default=""),
+    x_diag_trace: str = Header(default=""),
+):
     """Разрешает автоматические команды при новом запуске навыка."""
+    diag_id = str(x_diag_trace or "no-id")[:32]
+    started = time.perf_counter()
+    log.info("DIAG session-start[%s] endpoint received at=%.3f", diag_id, time.time())
     global _bridge_commands_enabled
     if not BRIDGE_SECRET:
         raise HTTPException(503, "На Render не задана переменная TTS_BRIDGE_SECRET")
     if not secrets.compare_digest(x_bridge_secret, BRIDGE_SECRET):
         raise HTTPException(401, "Неверный ключ моста")
+    guard_started = time.perf_counter()
     with _guard:
+        log.info("DIAG session-start[%s] acquired bridge _guard wait=%.3fs", diag_id, time.perf_counter() - guard_started)
         _bridge_commands_enabled = True
+    log.info("DIAG session-start[%s] completed duration=%.3fs", diag_id, time.perf_counter() - started)
     return {"ok": True, "message": "Автоматические команды разрешены"}
 
 

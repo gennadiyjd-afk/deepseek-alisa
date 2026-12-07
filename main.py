@@ -153,16 +153,21 @@ def wake_tts_bridge_on_skill_launch():
 
 def send_bridge_wait_command(job_key, job_id):
     """Передаёт станции команду навыку и не произносит её как обычную фразу."""
+    diag_id = str(job_id)[:10]
+    command_started = time.perf_counter()
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
-        logger.warning("Automatic wait command skipped: TTS bridge is not configured")
+        logger.warning("DIAG live[%s] bridge command skipped: bridge is not configured", diag_id)
         return False
 
     # Новая задача могла появиться после того, как предыдущая реплика
     # остановила мост. Перед первой командой ожидания обязательно снова
     # разрешаем автоматические команды моста.
-    if not activate_tts_bridge_session():
-        logger.warning("Automatic wait command skipped: bridge session is inactive")
+    activation_started = time.perf_counter()
+    logger.info("DIAG live[%s] bridge session activation BEGIN at=%.3f", diag_id, time.time())
+    if not activate_tts_bridge_session(diag_id=diag_id):
+        logger.warning("DIAG live[%s] bridge session activation FAILED after %.3fs", diag_id, time.perf_counter() - activation_started)
         return False
+    logger.info("DIAG live[%s] bridge session activation END duration=%.3fs", diag_id, time.perf_counter() - activation_started)
 
     now = time.time()
     with jobs_lock:
@@ -204,12 +209,14 @@ def send_bridge_wait_command(job_key, job_id):
         persist_job_maps()
 
     try:
+        logger.info("DIAG live[%s] main -> bridge command POST BEGIN at=%.3f", diag_id, time.time())
         response = requests.post(
             f"{TTS_BRIDGE_URL}/api/bridge/command",
             headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
-            json={"text": AUTO_WAIT_COMMAND},
+            json={"text": AUTO_WAIT_COMMAND, "diag_id": diag_id},
             timeout=25,
         )
+        logger.info("DIAG live[%s] main -> bridge command POST END http=%s duration=%.3fs", diag_id, response.status_code, time.perf_counter() - command_started)
         response.raise_for_status()
         logger.info("Automatic text_action command sent for job %s", job_id[:8])
         return True
@@ -228,7 +235,10 @@ def send_bridge_wait_command(job_key, job_id):
 
 def monitor_delayed_job(job_key, job_id):
     """Через заданную паузу запрашивает ожидание, затем проверяет готовность локально."""
+    diag_id = str(job_id)[:10]
     def run():
+        monitor_started = time.perf_counter()
+        logger.info("DIAG live[%s] auto-wait monitor BEGIN at=%.3f", diag_id, time.time())
         with jobs_lock:
             current = search_jobs.get(job_key)
             if not current or current.get("job_id") != job_id:
@@ -240,7 +250,9 @@ def monitor_delayed_job(job_key, job_id):
                 current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
             )
         first_command_at = started_at + initial_delay
+        logger.info("DIAG live[%s] auto-wait scheduled initial_delay=%.3fs", diag_id, initial_delay)
         time.sleep(max(0, first_command_at - time.time()))
+        logger.info("DIAG live[%s] auto-wait first check after %.3fs", diag_id, time.perf_counter() - monitor_started)
 
         # Первая команда отправляется только один раз: если ответ ещё pending,
         # Алиса произнесёт уведомление «Ответ ещё готовится».
@@ -756,12 +768,17 @@ def live_chat_in_background(
     job_key, job_id, request_id, generation, user_text, previous_messages
 ):
     """Получает ответ и записывает ход только пока тот же разговор остаётся активным."""
+    diag_id = str(job_id)[:10]
+    background_started = time.perf_counter()
+    logger.info("DIAG live[%s] background BEGIN at=%.3f history_messages=%s", diag_id, time.time(), len(previous_messages))
     try:
         messages = build_live_chat_messages(
             user_text,
             previous_messages,
             starting=not previous_messages,
         )
+        ai_started = time.perf_counter()
+        logger.info("DIAG live[%s] DeepSeek request BEGIN at=%.3f", diag_id, time.time())
         answer = ask_ai(
             messages,
             timeout=60,
@@ -770,6 +787,7 @@ def live_chat_in_background(
             retry_on_length=True,
             retry_max_tokens=1400,
         ).strip()
+        logger.info("DIAG live[%s] DeepSeek request END duration=%.3fs total_background=%.3fs", diag_id, time.perf_counter() - ai_started, time.perf_counter() - background_started)
         answer = limit_live_chat_answer(answer, max_chars=450)
         if not answer:
             raise RuntimeError("Empty live-chat answer")
@@ -821,6 +839,7 @@ def live_chat_in_background(
 
                 persist_job_maps()
                 should_deliver = bool(current.get("auto_delivery"))
+                logger.info("DIAG live[%s] ANSWER_READY at=%.3f chars=%s parts=%s auto_delivery=%s total=%.3fs", diag_id, time.time(), len(answer), len(current.get("parts") or []), should_deliver, time.perf_counter() - background_started)
             else:
                 should_deliver = False
 
@@ -850,6 +869,7 @@ def live_chat_in_background(
 
 async def handle_live_chat_request(body, job_key, user_text, start=False):
     """Обрабатывает одну реплику живого разговора через отдельное Redis-состояние."""
+    handler_started = time.perf_counter()
     state = load_live_chat_state(job_key) or {}
 
     if start or not state.get("active"):
@@ -873,6 +893,8 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
     save_live_chat_state(job_key, state)
 
     job_id = uuid.uuid4().hex
+    diag_id = job_id[:10]
+    logger.info("DIAG live[%s] handler BEGIN at=%.3f start=%s history_messages=%s", diag_id, time.time(), start, len(previous_messages))
     live_job = {
         "job_id": job_id,
         "kind": "live_chat",
@@ -888,9 +910,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         "auto_reading": True,
         
         "auto_wait_started_at": time.time(),
-        # В живом разговоре не ждём общий четырёхсекундный интервал:
-        # доставляем ответ сразу после готовности фоновой задачи.
-        "auto_wait_initial_delay": 0.0,
+        "auto_wait_initial_delay": AUTO_WAIT_INITIAL_DELAY,
         "auto_wait_command_cooldown": AUTO_WAIT_COMMAND_COOLDOWN,
         "auto_delivery_retry_interval": AUTO_WAIT_POLL_INTERVAL,
         "auto_wait_last_sent_at": 0,      
@@ -905,6 +925,7 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         search_jobs[job_key] = live_job
         persist_job_maps()
 
+    logger.info("DIAG live[%s] job stored; submitting DeepSeek background task after %.3fs", diag_id, time.perf_counter() - handler_started)
     future = executor.submit(
         live_chat_in_background,
         job_key,
@@ -944,22 +965,15 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
         )
 
     except asyncio.TimeoutError:
-        result_already_ready = False
+        logger.info("DIAG live[%s] webhook handler timed out at=%.3f after %.3fs; enabling auto delivery", diag_id, time.time(), time.perf_counter() - handler_started)
         with jobs_lock:
             current = search_jobs.get(job_key)
             if current and current.get("job_id") == job_id:
                 current["auto_delivery"] = True
                 current["auto_wait_last_sent_at"] = 0
-                result_already_ready = current.get("status") == "ready"
                 persist_job_maps()
 
-        # Не запускаем monitor_delayed_job: он сначала ждёт общий интервал,
-        # а затем может отправить промежуточную команду ожидания. В живом
-        # разговоре ответ запрашивается у навыка только после фактической
-        # готовности. Проверка result_already_ready закрывает гонку, когда
-        # фоновая задача завершилась прямо перед включением auto_delivery.
-        if result_already_ready:
-            auto_deliver_ready_job(job_key, job_id)
+        monitor_delayed_job(job_key, job_id)
         return make_response(body, "", tts="sil <[100]>")
 
     except Exception:
@@ -1398,17 +1412,21 @@ def stop_tts_bridge_for_interruption():
             return False
 
 
-def activate_tts_bridge_session():
+def activate_tts_bridge_session(diag_id=""):
     """Разрешает автоматические команды моста перед выдачей следующего фрагмента."""
+    diag_id = str(diag_id or "no-id")[:32]
+    activation_started = time.perf_counter()
+    logger.info("DIAG bridge-session[%s] main POST BEGIN at=%.3f", diag_id, time.time())
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("Bridge activation skipped: bridge is not configured")
         return False
     try:
         response = requests.post(
             f"{TTS_BRIDGE_URL}/api/bridge/session/start",
-            headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
+            headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET, "X-Diag-Trace": diag_id},
             timeout=8,
         )
+        logger.info("DIAG bridge-session[%s] main POST END http=%s duration=%.3fs", diag_id, response.status_code, time.perf_counter() - activation_started)
         response.raise_for_status()
         logger.info("Bridge session activated before answer delivery: HTTP %s", response.status_code)
         return True
@@ -1786,6 +1804,9 @@ def prepare_job_parts(job, answer):
 
 def deliver_job_part(body, job_key, job):
     """Выдаёт часть ответа и автоматически планирует чтение следующей."""
+    delivery_started = time.perf_counter()
+    diag_id = str(job.get("job_id") or "no-id")[:10]
+    logger.info("DIAG live[%s] delivery BEGIN at=%.3f", diag_id, time.time())
     schedule_next = False
     schedule_final = False
     part_text = ""
@@ -1860,6 +1881,7 @@ def deliver_job_part(body, job_key, job):
             schedule_next = True
 
     response = make_response(body, answer, final_history) if final_history is not None else make_response(body, answer)
+    logger.info("DIAG live[%s] Yandex response prepared part=%s/%s chars=%s duration=%.3fs", diag_id, index + 1, len(parts), len(answer), time.perf_counter() - delivery_started)
     if schedule_next:
         activate_tts_bridge_session()
         schedule_auto_next_part(
@@ -3706,8 +3728,11 @@ async def health():
 
 @app.post("/")
 async def main(body: dict):
+    webhook_started = time.perf_counter()
+    webhook_diag_id = uuid.uuid4().hex[:10]
     request_data = body.get("request", {})
     user_text = str(request_data.get("original_utterance") or "").strip()
+    logger.info("DIAG webhook[%s] BEGIN at=%.3f utterance=%r", webhook_diag_id, time.time(), user_text)
 
     # Временная диагностика голосовых команд. Не меняет маршрутизацию запросов.
     if user_text:
@@ -3728,6 +3753,7 @@ async def main(body: dict):
     user_id = session.get("user", {}).get("user_id")
     job_key = str(user_id or session_id)
     session_is_new = bool(session.get("new", False))
+    logger.info("DIAG webhook[%s] session parsed session_new=%s key=%s elapsed=%.3fs", webhook_diag_id, session_is_new, job_key[:12], time.perf_counter() - webhook_started)
 
     # session.new — штатный признак нового диалога Яндекс.Алисы. Он надёжнее
     # пустого original_utterance: первый запрос нового сеанса может уже содержать вопрос.
@@ -3919,6 +3945,18 @@ async def main(body: dict):
     with jobs_lock:
         job = search_jobs.get(job_key)
         interrupted = interrupted_list(job_key)
+    if job:
+        logger.info(
+            "DIAG webhook[%s] matched job=%s kind=%s status=%s retrieval=%s elapsed=%.3fs",
+            webhook_diag_id,
+            str(job.get("job_id") or "")[:10],
+            job.get("kind"),
+            job.get("status"),
+            retrieval_command,
+            time.perf_counter() - webhook_started,
+        )
+    else:
+        logger.info("DIAG webhook[%s] no active job; retrieval=%s elapsed=%.3fs", webhook_diag_id, retrieval_command, time.perf_counter() - webhook_started)
 
     # Обычное «Да» продолжает активную тему. Если активной нет, восстанавливаем
     # самую недавно прерванную из сохранённых.
@@ -4089,7 +4127,7 @@ async def main(body: dict):
     live_state = load_live_chat_state(job_key)
 
     if is_live_chat_start_command(user_text):
-        logger.info("Live chat start command received")
+        logger.info("DIAG webhook[%s] routed to live-chat START after %.3fs", webhook_diag_id, time.perf_counter() - webhook_started)
         return await handle_live_chat_request(
             body,
             job_key,
@@ -4099,7 +4137,7 @@ async def main(body: dict):
 
     if live_state and live_state.get("active") and user_text:
         # Служебные команды паузы/продолжения уже обработаны выше.
-        logger.info("Live chat utterance routed to persistent conversation")
+        logger.info("DIAG webhook[%s] routed to live-chat FOLLOW-UP after %.3fs", webhook_diag_id, time.perf_counter() - webhook_started)
         return await handle_live_chat_request(
             body,
             job_key,
