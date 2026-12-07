@@ -87,8 +87,7 @@ TTS_BRIDGE_URL = os.getenv("TTS_BRIDGE_URL", "").rstrip("/")
 TTS_BRIDGE_SECRET = os.getenv("TTS_BRIDGE_SECRET", "")
 AUTO_WAIT_COMMAND = "Алиса, я жду"
 AUTO_WAIT_INITIAL_DELAY = 0
-AUTO_WAIT_POLL_INTERVAL = 0.25
-AUTO_WAIT_NOTICE_DELAY = 4.0
+AUTO_WAIT_POLL_INTERVAL = 0.5
 AUTO_WAIT_COMMAND_COOLDOWN = 0.5
 
 
@@ -268,10 +267,28 @@ def send_bridge_wait_command(job_key, job_id):
 
 
 def monitor_delayed_job(job_key, job_id):
-    """Проверяет фоновую задачу каждые 0,25 с и сообщает об ожидании после 4 с."""
+    """Через заданную паузу запрашивает ожидание, затем проверяет готовность локально."""
     diag_id = str(job_id)[:10]
-
     def run():
+        monitor_started = time.perf_counter()
+        logger.info("DIAG live[%s] auto-wait monitor BEGIN at=%.3f", diag_id, time.time())
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if not current or current.get("job_id") != job_id:
+                return
+            started_at = float(
+                current.get("auto_wait_started_at", time.time()) or time.time()
+            )
+            initial_delay = float(
+                current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
+            )
+        first_command_at = started_at + initial_delay
+        logger.info("DIAG live[%s] auto-wait scheduled initial_delay=%.3fs", diag_id, initial_delay)
+        time.sleep(max(0, first_command_at - time.time()))
+        logger.info("DIAG live[%s] auto-wait first check after %.3fs", diag_id, time.perf_counter() - monitor_started)
+
+        # Первая команда отправляется только один раз: если ответ ещё pending,
+        # Алиса произнесёт уведомление «Ответ ещё готовится».
         with jobs_lock:
             current = search_jobs.get(job_key)
             if (
@@ -280,13 +297,21 @@ def monitor_delayed_job(job_key, job_id):
                 or not current.get("auto_delivery")
             ):
                 return
-            started_at = float(
-                current.get("auto_wait_started_at", time.time()) or time.time()
-            )
+            status = current.get("status")
+            part_index = int(current.get("part_index", 0))
 
-        notice_at = started_at + AUTO_WAIT_NOTICE_DELAY
-        next_notice_attempt = notice_at
+        if status == "ready":
+            if part_index == 0:
+                send_bridge_wait_command(job_key, job_id)
+            return
+        if status != "pending":
+            return
 
+        send_bridge_wait_command(job_key, job_id)
+
+        # После первой команды даём Алисе 0,5 секунды на обработку,
+        # затем проверяем внутреннее состояние задачи каждые 0,5 секунды.
+        time.sleep(AUTO_WAIT_POLL_INTERVAL)
         while True:
             with jobs_lock:
                 current = search_jobs.get(job_key)
@@ -298,36 +323,13 @@ def monitor_delayed_job(job_key, job_id):
                     return
                 status = current.get("status")
                 part_index = int(current.get("part_index", 0))
-                pending_notice_sent = bool(
-                    current.get("auto_wait_pending_command_sent")
-                    or current.get("auto_wait_pending_notice_spoken")
-                )
 
-            # Готовый ответ передаётся отдельным обработчиком сразу после
-            # сохранения результата; монитор больше не посылает команду.
             if status == "ready":
+                if part_index == 0:
+                    send_bridge_wait_command(job_key, job_id)
                 return
             if status != "pending":
                 return
-
-            now = time.time()
-            if (
-                now >= notice_at
-                and not pending_notice_sent
-                and part_index == 0
-                and now >= next_notice_attempt
-            ):
-                if send_bridge_wait_command(job_key, job_id):
-                    logger.info(
-                        "DIAG live[%s] one-time pending notice sent after %.2fs",
-                        diag_id,
-                        now - started_at,
-                    )
-                    next_notice_attempt = float("inf")
-                else:
-                    # При временной ошибке повторяем отправку реже, чем
-                    # внутреннюю проверку готовности задачи.
-                    next_notice_attempt = now + 0.5
 
             time.sleep(AUTO_WAIT_POLL_INTERVAL)
 
@@ -336,6 +338,7 @@ def monitor_delayed_job(job_key, job_id):
         daemon=True,
         name=f"auto-wait-{job_id[:8]}",
     ).start()
+
 
 def auto_deliver_ready_job(job_key, job_id):
     """Когда фоновый ответ готов, вызывает навык через text_action с короткими повторами при сбое."""
@@ -366,7 +369,26 @@ def auto_deliver_ready_job(job_key, job_id):
             )
         first_command_at = started_at + initial_delay
 
-        # Готовый ответ передаётся без дополнительной паузы.
+        time.sleep(max(0, first_command_at - time.time()))
+
+        # Если уже прозвучала первая команда ожидания, выдерживаем после неё
+        # согласованные 0,5 секунды, прежде чем запрашивать готовый ответ.
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if not current or current.get("job_id") != job_id:
+                return
+            pending_command_sent = bool(
+                current.get("auto_wait_pending_command_sent")
+            )
+            pending_command_at = float(
+                current.get("auto_wait_last_sent_at", 0) or 0
+            )
+        ready_command_not_before = (
+            max(first_command_at, pending_command_at + AUTO_WAIT_POLL_INTERVAL)
+            if pending_command_sent
+            else first_command_at
+        )
+        time.sleep(max(0, ready_command_not_before - time.time()))
 
         # Короткие повторы нужны только на случай временного сбоя отправки команды.
         for attempt in range(6):
@@ -390,6 +412,8 @@ def auto_deliver_ready_job(job_key, job_id):
         daemon=True,
         name=f"auto-deliver-{job_id[:8]}",
     ).start()
+
+
 
 def send_bridge_continue_command(job_key, job_id, expected_generation=None):
     """Просит активный навык выдать следующую часть готового ответа."""
@@ -1258,16 +1282,12 @@ def is_wait_command(text):
 
 
 def pending_job_notice(job):
-    """Возвращает единое короткое уведомление, если фоновый ответ ещё не готов."""
-    changed = False
+    """Не повторяет «Секундочку» при каждом обращении к ещё работающей задаче."""
     if not job.get("pending_notice_sent", False):
         job["pending_notice_sent"] = True
-        changed = True
-    if not job.get("auto_wait_pending_notice_spoken", False):
-        job["auto_wait_pending_notice_spoken"] = True
-        changed = True
-    if changed:
         persist_job_maps()
+        return "Хорошо"
+
     return "Ответ ещё готовится."
 
 def pending_job_response(body, job):
