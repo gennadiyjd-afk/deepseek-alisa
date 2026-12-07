@@ -87,8 +87,7 @@ TTS_BRIDGE_URL = os.getenv("TTS_BRIDGE_URL", "").rstrip("/")
 TTS_BRIDGE_SECRET = os.getenv("TTS_BRIDGE_SECRET", "")
 AUTO_WAIT_COMMAND = "Алиса, я жду"
 AUTO_WAIT_INITIAL_DELAY = 0
-AUTO_WAIT_POLL_INTERVAL = 0.25
-AUTO_WAIT_NOTICE_DELAY = 4.0
+AUTO_WAIT_POLL_INTERVAL = 0.5
 AUTO_WAIT_COMMAND_COOLDOWN = 0.5
 
 
@@ -157,6 +156,7 @@ def wake_tts_bridge_on_skill_launch():
 def send_bridge_wait_command(job_key, job_id):
     """Передаёт станции команду навыку и не произносит её как обычную фразу."""
     diag_id = str(job_id)[:10]
+    command_started = time.perf_counter()
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("DIAG live[%s] bridge command skipped: bridge is not configured", diag_id)
         return False
@@ -193,9 +193,11 @@ def send_bridge_wait_command(job_key, job_id):
 
     try:
         activation_started = time.perf_counter()
+        logger.info("DIAG live[%s] bridge session activation BEGIN at=%.3f", diag_id, time.time())
         if not activate_tts_bridge_session(diag_id=diag_id):
             logger.warning("DIAG live[%s] bridge session activation FAILED after %.3fs", diag_id, time.perf_counter() - activation_started)
             return False
+        logger.info("DIAG live[%s] bridge session activation END duration=%.3fs", diag_id, time.perf_counter() - activation_started)
 
         now = time.time()
         with jobs_lock:
@@ -240,12 +242,14 @@ def send_bridge_wait_command(job_key, job_id):
             bridge_wait_activation_in_progress.discard(activation_key)
 
     try:
+        logger.info("DIAG live[%s] main -> bridge command POST BEGIN at=%.3f", diag_id, time.time())
         response = requests.post(
             f"{TTS_BRIDGE_URL}/api/bridge/command",
             headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET},
             json={"text": AUTO_WAIT_COMMAND, "diag_id": diag_id},
             timeout=25,
         )
+        logger.info("DIAG live[%s] main -> bridge command POST END http=%s duration=%.3fs", diag_id, response.status_code, time.perf_counter() - command_started)
         response.raise_for_status()
         logger.info("Automatic text_action command sent for job %s", job_id[:8])
         return True
@@ -263,10 +267,28 @@ def send_bridge_wait_command(job_key, job_id):
 
 
 def monitor_delayed_job(job_key, job_id):
-    """Проверяет фоновую задачу каждые 0,25 с и сообщает об ожидании после 4 с."""
+    """Через заданную паузу запрашивает ожидание, затем проверяет готовность локально."""
     diag_id = str(job_id)[:10]
-
     def run():
+        monitor_started = time.perf_counter()
+        logger.info("DIAG live[%s] auto-wait monitor BEGIN at=%.3f", diag_id, time.time())
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if not current or current.get("job_id") != job_id:
+                return
+            started_at = float(
+                current.get("auto_wait_started_at", time.time()) or time.time()
+            )
+            initial_delay = float(
+                current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
+            )
+        first_command_at = started_at + initial_delay
+        logger.info("DIAG live[%s] auto-wait scheduled initial_delay=%.3fs", diag_id, initial_delay)
+        time.sleep(max(0, first_command_at - time.time()))
+        logger.info("DIAG live[%s] auto-wait first check after %.3fs", diag_id, time.perf_counter() - monitor_started)
+
+        # Первая команда отправляется только один раз: если ответ ещё pending,
+        # Алиса произнесёт уведомление «Ответ ещё готовится».
         with jobs_lock:
             current = search_jobs.get(job_key)
             if (
@@ -275,13 +297,21 @@ def monitor_delayed_job(job_key, job_id):
                 or not current.get("auto_delivery")
             ):
                 return
-            started_at = float(
-                current.get("auto_wait_started_at", time.time()) or time.time()
-            )
+            status = current.get("status")
+            part_index = int(current.get("part_index", 0))
 
-        notice_at = started_at + AUTO_WAIT_NOTICE_DELAY
-        next_notice_attempt = notice_at
+        if status == "ready":
+            if part_index == 0:
+                send_bridge_wait_command(job_key, job_id)
+            return
+        if status != "pending":
+            return
 
+        send_bridge_wait_command(job_key, job_id)
+
+        # После первой команды даём Алисе 0,5 секунды на обработку,
+        # затем проверяем внутреннее состояние задачи каждые 0,5 секунды.
+        time.sleep(AUTO_WAIT_POLL_INTERVAL)
         while True:
             with jobs_lock:
                 current = search_jobs.get(job_key)
@@ -293,36 +323,13 @@ def monitor_delayed_job(job_key, job_id):
                     return
                 status = current.get("status")
                 part_index = int(current.get("part_index", 0))
-                pending_notice_sent = bool(
-                    current.get("auto_wait_pending_command_sent")
-                    or current.get("auto_wait_pending_notice_spoken")
-                )
 
-            # Готовый ответ передаётся отдельным обработчиком сразу после
-            # сохранения результата; монитор больше не посылает команду.
             if status == "ready":
+                if part_index == 0:
+                    send_bridge_wait_command(job_key, job_id)
                 return
             if status != "pending":
                 return
-
-            now = time.time()
-            if (
-                now >= notice_at
-                and not pending_notice_sent
-                and part_index == 0
-                and now >= next_notice_attempt
-            ):
-                if send_bridge_wait_command(job_key, job_id):
-                    logger.info(
-                        "DIAG live[%s] one-time pending notice sent after %.2fs",
-                        diag_id,
-                        now - started_at,
-                    )
-                    next_notice_attempt = float("inf")
-                else:
-                    # При временной ошибке повторяем отправку реже, чем
-                    # внутреннюю проверку готовности задачи.
-                    next_notice_attempt = now + 0.5
 
             time.sleep(AUTO_WAIT_POLL_INTERVAL)
 
@@ -348,7 +355,7 @@ def auto_deliver_ready_job(job_key, job_id):
 
     def run():
         
-        # Учитываем индивидуальную стартовую задержку задачи (обычно нулевую).
+        # Используем индивидуальную задержку задачи.
         with jobs_lock:
             current = search_jobs.get(job_key)
             if not current or current.get("job_id") != job_id:
@@ -362,10 +369,26 @@ def auto_deliver_ready_job(job_key, job_id):
             )
         first_command_at = started_at + initial_delay
 
-        # Не вводим дополнительную паузу перед готовым ответом.
-        # Если предыдущая команда ещё проходит защитный интервал моста,
-        # send_bridge_wait_command вернёт False, и короткий цикл ниже повторит попытку.
         time.sleep(max(0, first_command_at - time.time()))
+
+        # Если уже прозвучала первая команда ожидания, выдерживаем после неё
+        # согласованные 0,5 секунды, прежде чем запрашивать готовый ответ.
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if not current or current.get("job_id") != job_id:
+                return
+            pending_command_sent = bool(
+                current.get("auto_wait_pending_command_sent")
+            )
+            pending_command_at = float(
+                current.get("auto_wait_last_sent_at", 0) or 0
+            )
+        ready_command_not_before = (
+            max(first_command_at, pending_command_at + AUTO_WAIT_POLL_INTERVAL)
+            if pending_command_sent
+            else first_command_at
+        )
+        time.sleep(max(0, ready_command_not_before - time.time()))
 
         # Короткие повторы нужны только на случай временного сбоя отправки команды.
         for attempt in range(6):
@@ -398,7 +421,10 @@ def send_bridge_continue_command(job_key, job_id, expected_generation=None):
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("DIAG continue[%s] skipped: bridge is not configured", diag_id)
         return False
+    logger.info("DIAG continue[%s] waiting bridge_operation_lock job=%s generation=%s", diag_id, job_id[:8], expected_generation)
+    lock_wait_started = time.monotonic()
     with bridge_operation_lock:
+        logger.info("DIAG continue[%s] acquired bridge_operation_lock wait=%.3fs", diag_id, time.monotonic() - lock_wait_started)
         with jobs_lock:
             current = search_jobs.get(job_key)
             valid = bool(
@@ -413,12 +439,14 @@ def send_bridge_continue_command(job_key, job_id, expected_generation=None):
                 logger.info("DIAG continue[%s] rejected by state check job=%s expected_generation=%s", diag_id, job_id[:8], expected_generation)
                 return False
         try:
+            logger.info("DIAG continue[%s] POST bridge command BEGIN job=%s", diag_id, job_id[:8])
             response = requests.post(
                 f"{TTS_BRIDGE_URL}/api/bridge/command",
                 headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET, "X-Diag-Trace": diag_id},
                 json={"text": "Алиса, продолжи", "diag_id": diag_id},
                 timeout=25,
             )
+            logger.info("DIAG continue[%s] POST bridge command END http=%s", diag_id, response.status_code)
             response.raise_for_status()
             logger.info("Automatic continuation command sent for job %s", job_id[:8])
             return True
@@ -429,7 +457,7 @@ def send_bridge_continue_command(job_key, job_id, expected_generation=None):
 
 def schedule_auto_next_part(job_key, job_id, part_text, pause_after_seconds=0.0):
     """Ждёт расчётную длительность чтения и дополнительную паузу; старые таймеры игнорируются."""
-    # Расчёт времени чтения: примерно 18 символов в секунду + 1 секунда запаса.
+    # Расчёт времени чтения: 19 символов в секунду + 0,5 секунды запаса.
     # Для заголовка новости дополнительно выдерживаем 1 секунду после чтения.
     estimated_seconds = max(4.0, len(str(part_text or "")) / 18.0 + 1.0)
     estimated_seconds += max(0.0, float(pause_after_seconds or 0.0))
@@ -1254,16 +1282,12 @@ def is_wait_command(text):
 
 
 def pending_job_notice(job):
-    """Возвращает единое короткое уведомление, если фоновый ответ ещё не готов."""
-    changed = False
+    """Не повторяет «Секундочку» при каждом обращении к ещё работающей задаче."""
     if not job.get("pending_notice_sent", False):
         job["pending_notice_sent"] = True
-        changed = True
-    if not job.get("auto_wait_pending_notice_spoken", False):
-        job["auto_wait_pending_notice_spoken"] = True
-        changed = True
-    if changed:
         persist_job_maps()
+        return "Хорошо"
+
     return "Ответ ещё готовится."
 
 def pending_job_response(body, job):
@@ -1381,6 +1405,12 @@ def is_continuation_repair_request(text):
     return correction and ("да" in command or explicit_continue)
 
 
+def is_short_ambiguous_interruption(text):
+    """Короткое сообщение может быть оговоркой, а не новым полноценным запросом."""
+    command = normalize_command(text)
+    return len(command) <= 24 and len(command.split()) <= 2
+
+
 def is_exit_skill_command(text):
     """Команды выхода из навыка, которые не должны попадать в DeepSeek."""
     command = normalize_command(text)
@@ -1396,13 +1426,17 @@ def stop_tts_bridge_for_interruption():
     # Serialize stop with automatic continue. If a continue is already in flight,
     # stop is sent after it; if stop wins, stale timers fail their generation check.
     diag_id = uuid.uuid4().hex[:10]
+    logger.info("DIAG stop[%s] waiting bridge_operation_lock", diag_id)
+    lock_wait_started = time.monotonic()
     with bridge_operation_lock:
+        logger.info("DIAG stop[%s] acquired bridge_operation_lock wait=%.3fs; POST bridge stop BEGIN", diag_id, time.monotonic() - lock_wait_started)
         try:
             response = requests.post(
                 f"{TTS_BRIDGE_URL}/api/bridge/stop",
                 headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET, "X-Diag-Trace": diag_id},
                 timeout=20,
             )
+            logger.info("DIAG stop[%s] POST bridge stop END http=%s", diag_id, response.status_code)
             response.raise_for_status()
             logger.info("Bridge stopped for incoming webhook utterance: HTTP %s", response.status_code)
             return True
@@ -1414,6 +1448,8 @@ def stop_tts_bridge_for_interruption():
 def activate_tts_bridge_session(diag_id=""):
     """Разрешает автоматические команды моста перед выдачей следующего фрагмента."""
     diag_id = str(diag_id or "no-id")[:32]
+    activation_started = time.perf_counter()
+    logger.info("DIAG bridge-session[%s] main POST BEGIN at=%.3f", diag_id, time.time())
     if not TTS_BRIDGE_URL or not TTS_BRIDGE_SECRET:
         logger.warning("Bridge activation skipped: bridge is not configured")
         return False
@@ -1423,6 +1459,7 @@ def activate_tts_bridge_session(diag_id=""):
             headers={"X-Bridge-Secret": TTS_BRIDGE_SECRET, "X-Diag-Trace": diag_id},
             timeout=8,
         )
+        logger.info("DIAG bridge-session[%s] main POST END http=%s duration=%.3fs", diag_id, response.status_code, time.perf_counter() - activation_started)
         response.raise_for_status()
         logger.info("Bridge session activated before answer delivery: HTTP %s", response.status_code)
         return True
@@ -1464,6 +1501,10 @@ def pause_active_job_for_incoming_utterance(job_key, user_text):
                 current.get("current_part_index"),
                 current.get("resume_part_index"),
                 current.get("auto_next_generation"),
+            )
+            logger.info(
+                "Incoming utterance paused current answer before processing: %r",
+                user_text[:160],
             )
     if should_stop_bridge:
         stop_tts_bridge_for_interruption()
@@ -3724,9 +3765,20 @@ async def main(body: dict):
     webhook_diag_id = uuid.uuid4().hex[:10]
     request_data = body.get("request", {})
     user_text = str(request_data.get("original_utterance") or "").strip()
-    logger.info("DIAG webhook[%s] BEGIN at=%.3f", webhook_diag_id, time.time())
+    logger.info("DIAG webhook[%s] BEGIN at=%.3f utterance=%r", webhook_diag_id, time.time(), user_text)
 
-    if not user_text:
+    # Временная диагностика голосовых команд. Не меняет маршрутизацию запросов.
+    if user_text:
+        diag_exit = is_exit_skill_command(user_text)
+        diag_pause = is_pause_command(user_text)
+        diag_stop = is_stop_command(user_text)
+        diag_continue = is_continue_command(user_text)
+        diag_repeat = is_repeat_answer_command(user_text)
+        logger.info(
+            "DIAG webhook utterance=%r | exit=%s pause=%s stop=%s continue=%s repeat=%s",
+            user_text, diag_exit, diag_pause, diag_stop, diag_continue, diag_repeat,
+        )
+    else:
         logger.info("DIAG webhook received empty original_utterance (skill launch/wakeup)")
 
     session = body.get("session", {})
@@ -4170,7 +4222,8 @@ async def main(body: dict):
         logger.info("Search task submitted; returning immediately to Alice")
         return make_response(body, "Сейчас посмотрю.")
 
-    # Обычный разговор: короткое ожидание в webhook, затем фоновая обработка.
+    # Обычный разговор: простые вопросы ждут до 3,35 секунды,
+    # сложные быстро переходят в фоновую обработку.
     complex_question = is_complex_question(user_text)
     wait_timeout = 0.35 if complex_question else 0.1
     logger.info(
