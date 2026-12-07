@@ -50,6 +50,8 @@ completed_answers = {}
 MAX_COMPLETED_ANSWERS = 2
 MAX_CONVERSATION_TOPICS = 2
 jobs_lock = threading.RLock()
+# Prevents parallel duplicate session activations for the same automatic wait stage.
+bridge_wait_activation_in_progress = set()
 # Serializes bridge continue/stop HTTP calls so a late timer cannot restart
 # playback after a newer webhook interruption has already stopped the bridge.
 bridge_operation_lock = threading.Lock()
@@ -84,7 +86,7 @@ LIVE_CHAT_LOCK = threading.RLock()
 TTS_BRIDGE_URL = os.getenv("TTS_BRIDGE_URL", "").rstrip("/")
 TTS_BRIDGE_SECRET = os.getenv("TTS_BRIDGE_SECRET", "")
 AUTO_WAIT_COMMAND = "Алиса, я жду"
-AUTO_WAIT_INITIAL_DELAY = 4
+AUTO_WAIT_INITIAL_DELAY = 0
 AUTO_WAIT_POLL_INTERVAL = 0.5
 AUTO_WAIT_COMMAND_COOLDOWN = 0.5
 
@@ -159,17 +161,10 @@ def send_bridge_wait_command(job_key, job_id):
         logger.warning("DIAG live[%s] bridge command skipped: bridge is not configured", diag_id)
         return False
 
-    # Новая задача могла появиться после того, как предыдущая реплика
-    # остановила мост. Перед первой командой ожидания обязательно снова
-    # разрешаем автоматические команды моста.
-    activation_started = time.perf_counter()
-    logger.info("DIAG live[%s] bridge session activation BEGIN at=%.3f", diag_id, time.time())
-    if not activate_tts_bridge_session(diag_id=diag_id):
-        logger.warning("DIAG live[%s] bridge session activation FAILED after %.3fs", diag_id, time.perf_counter() - activation_started)
-        return False
-    logger.info("DIAG live[%s] bridge session activation END duration=%.3fs", diag_id, time.perf_counter() - activation_started)
-
-    now = time.time()
+    # До сетевого запроса резервируем только сам факт активации.
+    # Это не меняет порядок: активация моста по-прежнему выполняется
+    # раньше резервирования и отправки команды ожидания.
+    activation_key = (job_key, job_id)
     with jobs_lock:
         current = search_jobs.get(job_key)
         if (
@@ -179,34 +174,72 @@ def send_bridge_wait_command(job_key, job_id):
             or current.get("status") not in ("pending", "ready")
         ):
             return False
-
-        # Если первый фрагмент уже выдан, повторная автоматическая команда
-        # не должна случайно запросить следующий фрагмент ответа.
         if current.get("status") == "ready" and int(current.get("part_index", 0)) > 0:
             return False
-
-        # Для одной задачи отправляем не более одной команды ожидания и
-        # одной команды получения готового ответа. Короткая защита 0,5 с
-        # предотвращает одновременные вызовы из monitor и auto-deliver.
         is_ready = current.get("status") == "ready"
         sent_flag = (
             "auto_wait_ready_command_sent"
             if is_ready
             else "auto_wait_pending_command_sent"
         )
+        # Если команда этой стадии уже зарезервирована, повторная активация
+        # не нужна. Проверка выполняется до сети, а ниже повторяется после неё.
         if current.get(sent_flag):
             return False
-
-        last_sent = float(current.get("auto_wait_last_sent_at", 0) or 0)
-        cooldown = float(
-            current.get("auto_wait_command_cooldown", AUTO_WAIT_COMMAND_COOLDOWN)
-        )
-        if now - last_sent < cooldown:
+        if activation_key in bridge_wait_activation_in_progress:
+            logger.info("DIAG live[%s] bridge session activation skipped: already in progress", diag_id)
             return False
+        bridge_wait_activation_in_progress.add(activation_key)
 
-        current[sent_flag] = True
-        current["auto_wait_last_sent_at"] = now
-        persist_job_maps()
+    try:
+        activation_started = time.perf_counter()
+        logger.info("DIAG live[%s] bridge session activation BEGIN at=%.3f", diag_id, time.time())
+        if not activate_tts_bridge_session(diag_id=diag_id):
+            logger.warning("DIAG live[%s] bridge session activation FAILED after %.3fs", diag_id, time.perf_counter() - activation_started)
+            return False
+        logger.info("DIAG live[%s] bridge session activation END duration=%.3fs", diag_id, time.perf_counter() - activation_started)
+
+        now = time.time()
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if (
+                not current
+                or current.get("job_id") != job_id
+                or not current.get("auto_delivery")
+                or current.get("status") not in ("pending", "ready")
+            ):
+                return False
+
+            # Если первый фрагмент уже выдан, повторная автоматическая команда
+            # не должна случайно запросить следующий фрагмент ответа.
+            if current.get("status") == "ready" and int(current.get("part_index", 0)) > 0:
+                return False
+
+            # Для одной задачи отправляем не более одной команды ожидания и
+            # одной команды получения готового ответа. Короткая защита 0,5 с
+            # предотвращает одновременные вызовы из monitor и auto-deliver.
+            is_ready = current.get("status") == "ready"
+            sent_flag = (
+                "auto_wait_ready_command_sent"
+                if is_ready
+                else "auto_wait_pending_command_sent"
+            )
+            if current.get(sent_flag):
+                return False
+
+            last_sent = float(current.get("auto_wait_last_sent_at", 0) or 0)
+            cooldown = float(
+                current.get("auto_wait_command_cooldown", AUTO_WAIT_COMMAND_COOLDOWN)
+            )
+            if now - last_sent < cooldown:
+                return False
+
+            current[sent_flag] = True
+            current["auto_wait_last_sent_at"] = now
+            persist_job_maps()
+    finally:
+        with jobs_lock:
+            bridge_wait_activation_in_progress.discard(activation_key)
 
     try:
         logger.info("DIAG live[%s] main -> bridge command POST BEGIN at=%.3f", diag_id, time.time())
