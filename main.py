@@ -75,7 +75,7 @@ REDIS_AVAILABLE = bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
 # Отдельное постоянное состояние режима «Живой разговор».
 # Оно намеренно не входит в REDIS_STATE_KEY и не очищается при session.new.
 LIVE_CHAT_REDIS_PREFIX = "deepseek-alisa:live-chat:v1:"
-LIVE_CHAT_HISTORY_LIMIT = 24  # 12 пар user/assistant
+LIVE_CHAT_HISTORY_LIMIT = 8  # 4 пары user/assistant
 LIVE_CHAT_MEMORY = {}  # fallback, если Redis временно не настроен
 LIVE_CHAT_LOCK = threading.RLock()
 
