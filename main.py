@@ -980,9 +980,21 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
             if current and current.get("job_id") == job_id:
                 current["auto_delivery"] = True
                 current["auto_wait_last_sent_at"] = 0
+                # Если DeepSeek успел завершить ответ до включения
+                # автоматической выдачи, запускаем её здесь.
+                # Если задача ещё выполняется, выдачу запустит
+                # live_chat_in_background после сохранения результата.
+                result_already_ready = current.get("status") == "ready"
                 persist_job_maps()
+            else:
+                result_already_ready = False
 
-        monitor_delayed_job(job_key, job_id)
+        # В «Живом разговоре» не запускаем monitor_delayed_job:
+        # он мог отправить команду ожидания одновременно с командой
+        # выдачи уже готового ответа из auto_deliver_ready_job.
+        if result_already_ready:
+            auto_deliver_ready_job(job_key, job_id)
+
         return make_response(body, "", tts="sil <[100]>")
 
     except Exception:
