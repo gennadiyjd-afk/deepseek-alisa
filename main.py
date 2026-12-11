@@ -237,11 +237,6 @@ def send_bridge_wait_command(job_key, job_id):
 
             current[sent_flag] = True
             current["auto_wait_last_sent_at"] = now
-            if not is_ready:
-                # Фиксируем отправку предварительной команды ожидания.
-                current["auto_wait_pending_command_sent_at"] = now
-                current["auto_wait_pending_webhook_received"] = False
-                current["auto_wait_pending_webhook_in_progress"] = False
             persist_job_maps()
     finally:
         with jobs_lock:
@@ -266,11 +261,8 @@ def send_bridge_wait_command(job_key, job_id):
             if current and current.get("job_id") == job_id:
                 if current.get("auto_wait_last_sent_at") == now:
                     current["auto_wait_last_sent_at"] = 0
-                    current[sent_flag] = False
-                    if sent_flag == "auto_wait_pending_command_sent":
-                        current["auto_wait_pending_command_sent_at"] = 0
-                        current["auto_wait_pending_webhook_received"] = False
-                        current["auto_wait_pending_webhook_in_progress"] = False
+                    current["auto_wait_pending_command_sent"] = False
+                    current["auto_wait_ready_command_sent"] = False
                     persist_job_maps()
         return False
 
@@ -345,66 +337,8 @@ def monitor_delayed_job(job_key, job_id):
         name=f"auto-wait-{job_id[:8]}",
     ).start()
 
-def wait_for_pending_webhook_resolution(job_key, job_id, timeout=25.0):
-    """Ждёт уже отправленный pending-вебхук; не запускает параллельную выдачу."""
-    with jobs_lock:
-        current = search_jobs.get(job_key)
-        if not current or current.get("job_id") != job_id:
-            return False
-        if not current.get("auto_wait_pending_command_sent"):
-            return True
-        sent_at = float(
-            current.get("auto_wait_pending_command_sent_at", 0) or time.time()
-        )
-
-    deadline = sent_at + max(1.0, float(timeout))
-    while True:
-        with jobs_lock:
-            current = search_jobs.get(job_key)
-            if (
-                not current
-                or current.get("job_id") != job_id
-                or not current.get("auto_delivery")
-                or current.get("status") != "ready"
-                or int(current.get("part_index", 0)) > 0
-                or current.get("auto_wait_ready_command_sent")
-            ):
-                return False
-
-            pending_sent = bool(current.get("auto_wait_pending_command_sent"))
-            webhook_received = bool(
-                current.get("auto_wait_pending_webhook_received")
-            )
-            webhook_in_progress = bool(
-                current.get("auto_wait_pending_webhook_in_progress")
-            )
-
-        if not pending_sent:
-            return True
-        if webhook_received and not webhook_in_progress:
-            # Первый вебхук завершился, пока задача ещё ожидала результат.
-            return True
-        if time.time() >= deadline:
-            if webhook_received and webhook_in_progress:
-                logger.warning(
-                    "DIAG live[%s] pending webhook is still in progress after %.1fs; "
-                    "skip second command to avoid interrupting its response",
-                    str(job_id)[:10],
-                    max(0.0, time.time() - sent_at),
-                )
-                return False
-            logger.warning(
-                "DIAG live[%s] pending webhook did not arrive within %.1fs; "
-                "using ready-command recovery",
-                str(job_id)[:10],
-                max(0.0, time.time() - sent_at),
-            )
-            return True
-        time.sleep(0.1)
-
-
 def auto_deliver_ready_job(job_key, job_id):
-    """Когда ответ готов, выдаёт его без конкурирующего повторного вебхука."""
+    """Когда фоновый ответ готов, вызывает навык через text_action с короткими повторами при сбое."""
     with jobs_lock:
         current = search_jobs.get(job_key)
         if (
@@ -417,25 +351,24 @@ def auto_deliver_ready_job(job_key, job_id):
         persist_job_maps()
 
     def run():
+        
+        # Используем индивидуальную задержку задачи.
         with jobs_lock:
             current = search_jobs.get(job_key)
             if not current or current.get("job_id") != job_id:
                 return
+            started_at = float(current.get("auto_wait_started_at", time.time()) or time.time())
+            initial_delay = float(
+                current.get("auto_wait_initial_delay", AUTO_WAIT_INITIAL_DELAY)
+            )
             retry_interval = float(
                 current.get("auto_delivery_retry_interval", AUTO_WAIT_POLL_INTERVAL)
             )
-            pending_command_sent = bool(
-                current.get("auto_wait_pending_command_sent")
-            )
+        first_command_at = started_at + initial_delay
 
-        # Если предварительная команда уже ушла в мост, сначала даём её
-        # вебхуку самому забрать готовый ответ. Вторую команду отправляем
-        # только если первый вебхук уже вернулся с промежуточным ожиданием.
-        if pending_command_sent and not wait_for_pending_webhook_resolution(
-            job_key, job_id
-        ):
-            return
+        # Готовый ответ передаётся без дополнительной паузы.
 
+        # Короткие повторы нужны только на случай временного сбоя отправки команды.
         for attempt in range(6):
             with jobs_lock:
                 current = search_jobs.get(job_key)
@@ -481,6 +414,11 @@ def send_bridge_continue_command(job_key, job_id, expected_generation=None):
             if not valid:
                 logger.info("DIAG continue[%s] rejected by state check job=%s expected_generation=%s", diag_id, job_id[:8], expected_generation)
                 return False
+            # Отмечаем ровно одно ожидаемое событие до отправки команды:
+            # вебхук Алисы может прийти повторно даже при одном POST в мост.
+            current["auto_continue_pending_generation"] = int(current.get("auto_next_generation", 0))
+            current["auto_continue_pending_sent_at"] = time.time()
+            persist_job_maps()
         try:
             logger.info("DIAG continue[%s] POST bridge command BEGIN job=%s", diag_id, job_id[:8])
             response = requests.post(
@@ -494,6 +432,16 @@ def send_bridge_continue_command(job_key, job_id, expected_generation=None):
             logger.info("Automatic continuation command sent for job %s", job_id[:8])
             return True
         except Exception:
+            with jobs_lock:
+                current = search_jobs.get(job_key)
+                if (
+                    current
+                    and current.get("job_id") == job_id
+                    and current.get("auto_continue_pending_generation") == expected_generation
+                ):
+                    current.pop("auto_continue_pending_generation", None)
+                    current.pop("auto_continue_pending_sent_at", None)
+                    persist_job_maps()
             logger.exception("DIAG continue[%s] bridge command failed", diag_id)
             return False
 
@@ -4031,6 +3979,46 @@ async def main(body: dict):
     is_bridge_auto_continue = normalized_bridge_command == "алиса продолжи"
     is_wait_command_utterance = is_wait_command(user_text)
     if is_bridge_auto_continue:
+        # Один POST к мосту иногда приводит к двум одинаковым вебхукам Алисы.
+        # Принимаем только первый вебхук для ожидаемого поколения; повторный
+        # запрос в течение короткого окна завершаем молча, не двигая part_index.
+        duplicate_auto_continue = False
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if current:
+                now = time.time()
+                pending_generation = current.get("auto_continue_pending_generation")
+                pending_sent_at = float(current.get("auto_continue_pending_sent_at") or 0)
+                current_generation = int(current.get("auto_next_generation", 0))
+                last_accepted_at = float(current.get("auto_continue_last_accepted_at") or 0)
+
+                if pending_generation is not None:
+                    pending_age = now - pending_sent_at if pending_sent_at else 999999
+                    if int(pending_generation) == current_generation and pending_age <= 30.0:
+                        current["auto_continue_last_accepted_at"] = now
+                        current["auto_continue_last_accepted_generation"] = int(pending_generation)
+                        current.pop("auto_continue_pending_generation", None)
+                        current.pop("auto_continue_pending_sent_at", None)
+                        persist_job_maps()
+                        logger.info(
+                            "DIAG auto-continue claimed once job=%s generation=%s",
+                            str(current.get("job_id") or "")[:8], pending_generation,
+                        )
+                    elif pending_age <= 30.0:
+                        # Команда относится к уже отменённому поколению: не
+                        # позволяем запоздалому вебхуку возобновить старое чтение.
+                        duplicate_auto_continue = True
+                    else:
+                        current.pop("auto_continue_pending_generation", None)
+                        current.pop("auto_continue_pending_sent_at", None)
+                elif last_accepted_at and now - last_accepted_at <= 5.0:
+                    duplicate_auto_continue = True
+
+        if duplicate_auto_continue:
+            logger.warning(
+                "DIAG duplicate/stale bridge auto-continue ignored; no fragment advanced"
+            )
+            return make_response(body, "", tts="sil <[100]>")
         logger.info("Bridge auto-continue recognized; skipping incoming-utterance interruption")
     elif is_continue_command(user_text):
         # Явное «Продолжи» — команда возобновления, а не новая реплика.
@@ -4063,20 +4051,6 @@ async def main(body: dict):
     with jobs_lock:
         job = search_jobs.get(job_key)
         interrupted = interrupted_list(job_key)
-        if (
-            is_wait_command_utterance
-            and job
-            and job.get("auto_wait_pending_command_sent")
-            and not job.get("auto_wait_pending_webhook_received")
-        ):
-            # Фиксируем первый вебхук, вызванный предварительной командой.
-            # Повторные «я жду» не должны переоткрывать уже завершённый вебхук.
-            current = search_jobs.get(job_key)
-            if current and current.get("job_id") == job.get("job_id"):
-                current["auto_wait_pending_webhook_received"] = True
-                current["auto_wait_pending_webhook_in_progress"] = True
-                persist_job_maps()
-                job = dict(current)
     if job:
         logger.info(
             "DIAG webhook[%s] matched job=%s kind=%s status=%s retrieval=%s elapsed=%.3fs",
@@ -4172,11 +4146,6 @@ async def main(body: dict):
                     notice = "Хорошо"
 
             if notice is not None:
-                with jobs_lock:
-                    current = search_jobs.get(job_key)
-                    if current and current.get("job_id") == job.get("job_id"):
-                        current["auto_wait_pending_webhook_in_progress"] = False
-                        persist_job_maps()
                 return make_response(body, notice)
             # Задача успела завершиться между проверками — ниже выдадим результат.
         else:
@@ -4222,14 +4191,7 @@ async def main(body: dict):
                     ):
                         current["auto_wait_ready_command_sent"] = True
                     persist_job_maps()
-            try:
-                return deliver_job_part(body, job_key, job)
-            finally:
-                with jobs_lock:
-                    current = search_jobs.get(job_key)
-                    if current and current.get("job_id") == job.get("job_id"):
-                        current["auto_wait_pending_webhook_in_progress"] = False
-                        persist_job_maps()
+            return deliver_job_part(body, job_key, job)
 
         # Короткая посторонняя реплика может быть ошибкой ввода/распознавания.
         # Не уничтожаем из-за неё готовый многочастный ответ.
