@@ -743,7 +743,10 @@ def build_live_chat_messages(user_text, history, starting=False):
         "Не развивай длинные рассуждения, не составляй списки и не разбивай ответ на части. "
         "Если тема требует подробностей, дай короткую основную мысль и дождись уточняющего вопроса. "
         "Не упоминай технические команды, Redis, режим или устройство навыка. "
-        "Если это начало разговора, не предлагай темы самостоятельно. Скажи: «Конечно! О чём сегодня поговорим?» и дождись ответа пользователя."
+        "Приветствие в начале живого разговора произносит сам навык, а не ты. "
+        "Не повторяй приветствие и не начинай разговор заново. "
+        "Если пользователь задал вопрос или назвал тему, сразу отвечай по существу. "
+        "Не предлагай темы самостоятельно, если пользователь ещё не назвал тему."
     )
     # build_chat_messages добавил текущую реплику последней; сначала вставляем старую историю.
     current = messages.pop()
@@ -889,8 +892,31 @@ async def handle_live_chat_request(body, job_key, user_text, start=False):
             "active_request_id": None,
             "pending_user_text": "",
         }
-        if start:
-            user_text = "Давай начнём разговор. Скажи: «Конечно! О чём сегодня поговорим?»"
+
+    if start:
+        # Начало разговора отвечает сам навык: без запроса к DeepSeek,
+        # фонового задания и запуска TTS-моста. Приветствие сохраняется
+        # как реплика ассистента, чтобы модель знала, что оно уже прозвучало.
+        greeting = "Конечно! О чём сегодня поговорим?"
+        state["messages"] = [{"role": "assistant", "content": greeting}]
+        state["active"] = True
+        state["active_request_id"] = None
+        state["pending_user_text"] = ""
+        save_live_chat_state(job_key, state)
+
+        # Инвалидируем только прежнее задание живого разговора; обычные
+        # поисковые/ответные задания и сохранённые ответы не затрагиваем.
+        with jobs_lock:
+            current = search_jobs.get(job_key)
+            if current and current.get("kind") == "live_chat":
+                search_jobs.pop(job_key, None)
+                persist_job_maps()
+
+        logger.info(
+            "Live-chat START returned fixed greeting without DeepSeek; generation=%s",
+            state["generation"],
+        )
+        return make_response(body, greeting)
 
     request_id = uuid.uuid4().hex
     generation = int(state.get("generation", 1))
