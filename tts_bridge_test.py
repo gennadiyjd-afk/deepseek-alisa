@@ -595,6 +595,12 @@ def index(_: bool = Depends(require_password)):
     return HTML_PAGE
 
 
+@app.get("/diagnostics", response_class=HTMLResponse)
+def diagnostics_page(_: bool = Depends(require_password)):
+    """Separate read-and-test panel; it does not change bridge session state."""
+    return DIAGNOSTICS_PAGE
+
+
 @app.post("/api/start")
 def start_login(_: bool = Depends(require_password)):
     with _guard:
@@ -675,9 +681,11 @@ def say(
         return {"ok": True, "message": "Команда отправлена"}
     except Exception as exc:
         log.exception("Ошибка отправки тестовой фразы")
+        match = re.search(r"HTTP (\d{3})", str(exc))
+        safe_reason = f"Яндекс вернул HTTP {match.group(1)}" if match else type(exc).__name__
         raise HTTPException(
             502,
-            f"Не удалось отправить фразу: {type(exc).__name__}",
+            f"Не удалось отправить фразу: {safe_reason}",
         )
 
 
@@ -777,7 +785,9 @@ def send_voice_command(text: str, require_active_bridge: bool = False, diag_id: 
             raise
         except Exception as exc:
             log.exception("Ошибка отправки текстовой команды")
-            raise HTTPException(502, f"Ошибка отправки команды: {type(exc).__name__}")
+            match = re.search(r"HTTP (\d{3})", str(exc))
+            safe_reason = f"Яндекс вернул HTTP {match.group(1)}" if match else type(exc).__name__
+            raise HTTPException(502, f"Ошибка отправки команды: {safe_reason}")
 
 
 @app.post("/api/command")
@@ -1063,3 +1073,128 @@ refresh();
 </body>
 </html>
 """
+
+DIAGNOSTICS_PAGE = r"""
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Диагностика TTS-моста</title>
+<style>
+:root { color-scheme: light; }
+body { font-family: system-ui, Arial, sans-serif; max-width: 720px; margin: 22px auto; padding: 0 14px; line-height: 1.45; color: #202124; background: #f5f6f8; }
+header, section { background: white; border-radius: 14px; padding: 16px; margin: 12px 0; box-shadow: 0 1px 7px #0000000d; }
+h1 { font-size: 1.4rem; margin: 0 0 8px; }
+h2 { font-size: 1.05rem; margin: 0 0 8px; }
+p { margin: 6px 0 12px; color: #555; }
+button { width: 100%; padding: 13px; margin: 7px 0; border: 0; border-radius: 9px; background: #202124; color: white; font-size: 16px; }
+button:disabled { opacity: .55; }
+textarea { box-sizing: border-box; width: 100%; padding: 11px; border: 1px solid #bbb; border-radius: 9px; font: inherit; }
+.result { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border-radius: 8px; background: #f0f1f3; margin-top: 8px; min-height: 22px; }
+.ok { border-left: 4px solid #27834a; }
+.bad { border-left: 4px solid #b3261e; }
+.pending { border-left: 4px solid #8a6d1d; }
+.small { font-size: .88rem; color: #666; }
+a { color: #1458a6; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Диагностика TTS-моста</h1>
+  <p>Проверки выполняются только по нажатию. Автоматические команды навыка не запускаются, авторизация не сбрасывается.</p>
+  <p class="small"><a href="/">Вернуться к обычной форме подключения</a></p>
+  <button id="runAll">Проверить состояние моста</button>
+  <div id="overall" class="result">Проверка ещё не запускалась.</div>
+</header>
+<section>
+  <h2>1. Доступность Render-моста</h2>
+  <p>Без обращения к Яндексу и без отправки команд на колонку.</p>
+  <div id="health" class="result">Ожидает проверки.</div>
+</section>
+<section>
+  <h2>2. Авторизация Яндекса</h2>
+  <p>Проверяется состояние текущей сессии и наличие личной станции. Новая авторизация не запускается.</p>
+  <div id="auth" class="result">Ожидает проверки.</div>
+</section>
+<section>
+  <h2>3. Проверка обычной фразы — phrase_action</h2>
+  <p>Колонка произнесёт введённый текст. Это реальная тестовая отправка.</p>
+  <textarea id="phrase" rows="2" maxlength="500" placeholder="Например: Проверка обычной фразы."></textarea>
+  <button id="sendPhrase">Отправить тестовую фразу</button>
+  <div id="phraseResult" class="result">Не отправлялась.</div>
+</section>
+<section>
+  <h2>4. Проверка текстовой команды — text_action</h2>
+  <p>Текст будет передан Алисе как команда, а не как фраза для произнесения. Вводи команду осознанно.</p>
+  <textarea id="command" rows="2" maxlength="500" placeholder="Введи тестовую команду Алисе"></textarea>
+  <button id="sendCommand">Отправить текстовую команду</button>
+  <div id="commandResult" class="result">Не отправлялась.</div>
+</section>
+<p class="small">В диагностике не показываются cookies, CSRF-токены, пароли и секреты моста.</p>
+<script>
+const $ = id => document.getElementById(id);
+function show(id, text, kind = "pending") {
+  const el = $(id); el.textContent = text; el.className = "result " + kind;
+}
+async function request(path, method = "GET", body = null) {
+  const options = { method, headers: {} };
+  if (body !== null) { options.headers["Content-Type"] = "application/json"; options.body = JSON.stringify(body); }
+  let response;
+  try { response = await fetch(path, options); }
+  catch (e) { throw new Error("Сетевая ошибка: " + e.message); }
+  const raw = await response.text();
+  let data = {};
+  try { data = raw ? JSON.parse(raw) : {}; }
+  catch (_) { throw new Error("HTTP " + response.status + ": сервер вернул не JSON"); }
+  if (!response.ok) throw new Error("HTTP " + response.status + ": " + (data.detail || data.message || "ошибка запроса"));
+  return {status: response.status, data};
+}
+async function checkHealth() {
+  try {
+    const r = await request("/health");
+    show("health", "Успешно · HTTP " + r.status + " · " + (r.data.status || "ответ получен"), "ok");
+    return true;
+  } catch (e) { show("health", e.message, "bad"); return false; }
+}
+async function checkAuth() {
+  try {
+    const r = await request("/api/status");
+    const d = r.data;
+    const station = (d.devices || []).map(x => x.name).join(", ") || "не определена";
+    const details = "HTTP " + r.status + " · состояние: " + d.status + "\n" + (d.message || "") + "\nЛичная станция: " + station + (d.error ? "\nОшибка: " + d.error : "");
+    show("auth", details, d.status === "ready" ? "ok" : "pending");
+    return d.status === "ready";
+  } catch (e) { show("auth", e.message, "bad"); return false; }
+}
+async function runBaseChecks() {
+  $("runAll").disabled = true;
+  show("overall", "Выполняю две безопасные проверки…", "pending");
+  const h = await checkHealth();
+  const a = await checkAuth();
+  show("overall", h && a ? "Мост доступен, авторизация Яндекса готова." : h ? "Мост доступен, но авторизация не готова или требует проверки." : "Сам мост недоступен. Проверки отправки команд выполнять не следует.", h && a ? "ok" : "bad");
+  $("runAll").disabled = false;
+}
+$("runAll").addEventListener("click", runBaseChecks);
+$("sendPhrase").addEventListener("click", async () => {
+  const phrase = $("phrase").value.trim();
+  if (!phrase) { show("phraseResult", "Сначала введи фразу.", "bad"); return; }
+  $("sendPhrase").disabled = true; show("phraseResult", "Отправляю phrase_action…");
+  try { const r = await request("/api/say", "POST", {phrase}); show("phraseResult", "Принято сервером · HTTP " + r.status + " · " + (r.data.message || "команда отправлена"), "ok"); }
+  catch (e) { show("phraseResult", e.message, "bad"); }
+  finally { $("sendPhrase").disabled = false; }
+});
+$("sendCommand").addEventListener("click", async () => {
+  const text = $("command").value.trim();
+  if (!text) { show("commandResult", "Сначала введи текстовую команду.", "bad"); return; }
+  $("sendCommand").disabled = true; show("commandResult", "Отправляю text_action…");
+  try { const r = await request("/api/command", "POST", {text}); show("commandResult", "Принято сервером · HTTP " + r.status + " · " + (r.data.message || "команда отправлена"), "ok"); }
+  catch (e) { show("commandResult", e.message, "bad"); }
+  finally { $("sendCommand").disabled = false; }
+});
+runBaseChecks();
+</script>
+</body>
+</html>
+"""
+
