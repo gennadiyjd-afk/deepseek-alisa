@@ -1,7 +1,7 @@
 import asyncio
-import json
 import logging
 import os
+import time
 import uuid
 from typing import Any
 
@@ -14,8 +14,9 @@ logger = logging.getLogger("deepseek_alisa_gateway")
 app = FastAPI(title="DeepSeek Alice Tunnel Gateway")
 
 TUNNEL_TOKEN = os.getenv("TUNNEL_TOKEN", "")
-TUNNEL_WAIT_SECONDS = float(os.getenv("TUNNEL_WAIT_SECONDS", "8"))
-REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "40"))
+# The complete webhook must finish comfortably before Yandex Dialogs' timeout.
+WEBHOOK_BUDGET_SECONDS = float(os.getenv("WEBHOOK_BUDGET_SECONDS", "3.75"))
+TUNNEL_WAIT_SECONDS = float(os.getenv("TUNNEL_WAIT_SECONDS", "0.5"))
 
 active_tunnel: WebSocket | None = None
 tunnel_lock = asyncio.Lock()
@@ -24,13 +25,41 @@ tunnel_ready = asyncio.Event()
 pending: dict[str, asyncio.Future] = {}
 
 
+def yandex_fallback(body: Any, message: str) -> dict:
+    """Return a valid, short Alice webhook response when the phone is unavailable."""
+    if not isinstance(body, dict):
+        body = {}
+
+    session = body.get("session")
+    if not isinstance(session, dict):
+        session = {}
+
+    state = body.get("state")
+    if not isinstance(state, dict):
+        state = {}
+    session_state = state.get("session")
+    if not isinstance(session_state, dict):
+        session_state = {}
+    history = session_state.get("history", [])
+    if not isinstance(history, list):
+        history = []
+
+    return {
+        "version": body.get("version") or "1.0",
+        "session": session,
+        "response": {
+            "text": message,
+            "end_session": False,
+        },
+        "session_state": {"history": history[-4:]},
+    }
+
+
 @app.get("/health")
 @app.head("/health")
 async def health():
-    # Keep this endpoint healthy even when the phone is temporarily offline.
-    # UptimeRobot wakes/checks Render; the phone client reconnects independently.
-    connected = active_tunnel is not None
-    return {"status": "ok", "tunnel_connected": connected}
+    # Health stays green while the phone is offline; UptimeRobot checks Render only.
+    return {"status": "ok", "tunnel_connected": active_tunnel is not None}
 
 
 @app.websocket("/tunnel")
@@ -78,61 +107,94 @@ async def tunnel(websocket: WebSocket):
 
 @app.post("/")
 async def yandex_webhook(request: Request):
-    if not TUNNEL_TOKEN:
-        return JSONResponse(
-            {"response": {"text": "Шлюз ещё не настроен."}, "version": "1.0"},
-            status_code=503,
-        )
+    started = time.monotonic()
+    deadline = started + WEBHOOK_BUDGET_SECONDS
+    request_id: str | None = None
+    future: asyncio.Future | None = None
+    body: Any = {}
 
     try:
-        body: Any = await request.json()
+        body = await request.json()
     except Exception:
         return JSONResponse({"error": "Expected a JSON request body"}, status_code=400)
 
-    # A cold Render instance may wake before the phone has reconnected.
-    if active_tunnel is None:
-        try:
-            await asyncio.wait_for(tunnel_ready.wait(), timeout=TUNNEL_WAIT_SECONDS)
-        except asyncio.TimeoutError:
-            return JSONResponse(
-                {"error": "Телефонный сервер временно недоступен. Повторите запрос."},
-                status_code=503,
-                headers={"Retry-After": "5"},
-            )
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Expected a JSON object"}, status_code=400)
 
-    ws = active_tunnel
-    if ws is None:
-        return JSONResponse({"error": "Tunnel is not connected"}, status_code=503)
-
-    request_id = uuid.uuid4().hex
-    loop = asyncio.get_running_loop()
-    future = loop.create_future()
-    pending[request_id] = future
+    if not TUNNEL_TOKEN:
+        return JSONResponse(
+            yandex_fallback(body, "Навык временно недоступен. Попробуйте ещё раз."),
+            status_code=200,
+        )
 
     try:
-        async with send_lock:
-            # Re-check after acquiring the lock: the phone may have disconnected.
-            if active_tunnel is not ws:
-                raise RuntimeError("Phone tunnel disconnected")
-            await ws.send_json({"type": "request", "id": request_id, "body": body})
+        # Allow a brief reconnect window, but count it against the single total budget.
+        if active_tunnel is None:
+            remaining = deadline - time.monotonic()
+            wait_for_tunnel = min(TUNNEL_WAIT_SECONDS, max(0.0, remaining))
+            if wait_for_tunnel <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait_for(tunnel_ready.wait(), timeout=wait_for_tunnel)
 
-        result = await asyncio.wait_for(future, timeout=REQUEST_TIMEOUT_SECONDS)
+        ws = active_tunnel
+        if ws is None:
+            raise ConnectionError("Phone tunnel is not connected")
+
+        request_id = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        pending[request_id] = future
+
+        async with send_lock:
+            if active_tunnel is not ws:
+                raise ConnectionError("Phone tunnel disconnected before forwarding")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            await asyncio.wait_for(
+                ws.send_json({"type": "request", "id": request_id, "body": body}),
+                timeout=remaining,
+            )
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+
+        result = await asyncio.wait_for(future, timeout=remaining)
         status_code = int(result.get("status_code", 200))
         response_body = result.get("json_body")
-        if response_body is None:
-            response_body = {"error": "Phone returned an empty response"}
-        return JSONResponse(content=response_body, status_code=status_code)
+
+        # Alice expects a normal webhook response, not an upstream HTTP error.
+        if status_code != 200 or not isinstance(response_body, dict):
+            logger.warning("Phone returned unusable response: status=%s", status_code)
+            return JSONResponse(
+                yandex_fallback(body, "Не удалось получить ответ. Попробуйте повторить вопрос."),
+                status_code=200,
+            )
+
+        if "response" not in response_body or "version" not in response_body:
+            logger.warning("Phone response does not match Alice webhook format")
+            return JSONResponse(
+                yandex_fallback(body, "Получен некорректный ответ. Попробуйте ещё раз."),
+                status_code=200,
+            )
+
+        return JSONResponse(content=response_body, status_code=200)
 
     except asyncio.TimeoutError:
-        logger.warning("Phone response timed out for request %s", request_id)
+        elapsed = time.monotonic() - started
+        logger.warning("Webhook budget exhausted after %.3fs", elapsed)
         return JSONResponse(
-            {"error": "Время ожидания ответа смартфона истекло."},
-            status_code=504,
+            yandex_fallback(body, "Ответ задерживается. Пожалуйста, повторите запрос."),
+            status_code=200,
         )
     except Exception:
         logger.exception("Could not forward webhook request to phone")
-        return JSONResponse({"error": "Phone tunnel is unavailable"}, status_code=503)
+        return JSONResponse(
+            yandex_fallback(body, "Связь со смартфоном временно отсутствует. Попробуйте ещё раз."),
+            status_code=200,
+        )
     finally:
-        pending.pop(request_id, None)
-        if not future.done():
+        if request_id is not None:
+            pending.pop(request_id, None)
+        if future is not None and not future.done():
             future.cancel()

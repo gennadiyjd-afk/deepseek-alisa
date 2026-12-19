@@ -11,7 +11,7 @@ services:
     envVars:
       - key: TUNNEL_TOKEN
         generateValue: true
+      - key: WEBHOOK_BUDGET_SECONDS
+        value: "3.75"
       - key: TUNNEL_WAIT_SECONDS
-        value: "8"
-      - key: REQUEST_TIMEOUT_SECONDS
-        value: "40"
+        value: "0.5"
