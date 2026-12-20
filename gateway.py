@@ -109,9 +109,16 @@ async def tunnel(websocket: WebSocket):
 async def yandex_webhook(request: Request):
     started = time.monotonic()
     deadline = started + WEBHOOK_BUDGET_SECONDS
+    trace_id = uuid.uuid4().hex[:8]
+    stage = "read_request"
     request_id: str | None = None
     future: asyncio.Future | None = None
     body: Any = {}
+
+    logger.info(
+        "Webhook[%s] received; budget=%.3fs tunnel_connected=%s",
+        trace_id, WEBHOOK_BUDGET_SECONDS, active_tunnel is not None,
+    )
 
     try:
         body = await request.json()
@@ -130,11 +137,21 @@ async def yandex_webhook(request: Request):
     try:
         # Allow a brief reconnect window, but count it against the single total budget.
         if active_tunnel is None:
-            remaining = deadline - time.monotonic()
+            stage = "wait_for_tunnel"
+            wait_started = time.monotonic()
+            remaining = deadline - wait_started
             wait_for_tunnel = min(TUNNEL_WAIT_SECONDS, max(0.0, remaining))
+            logger.info(
+                "Webhook[%s] tunnel absent; waiting up to %.3fs (remaining=%.3fs)",
+                trace_id, wait_for_tunnel, max(0.0, remaining),
+            )
             if wait_for_tunnel <= 0:
                 raise asyncio.TimeoutError
             await asyncio.wait_for(tunnel_ready.wait(), timeout=wait_for_tunnel)
+            logger.info(
+                "Webhook[%s] tunnel became ready after %.3fs",
+                trace_id, time.monotonic() - wait_started,
+            )
 
         ws = active_tunnel
         if ws is None:
@@ -144,22 +161,44 @@ async def yandex_webhook(request: Request):
         future = asyncio.get_running_loop().create_future()
         pending[request_id] = future
 
+        stage = "wait_for_send_lock"
+        lock_wait_started = time.monotonic()
         async with send_lock:
+            lock_wait = time.monotonic() - lock_wait_started
+            logger.info("Webhook[%s] send_lock acquired after %.3fs", trace_id, lock_wait)
             if active_tunnel is not ws:
                 raise ConnectionError("Phone tunnel disconnected before forwarding")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise asyncio.TimeoutError
+            stage = "send_to_phone"
+            send_started = time.monotonic()
             await asyncio.wait_for(
                 ws.send_json({"type": "request", "id": request_id, "body": body}),
                 timeout=remaining,
             )
+            logger.info(
+                "Webhook[%s] request forwarded to phone; send=%.3fs elapsed=%.3fs",
+                trace_id, time.monotonic() - send_started, time.monotonic() - started,
+            )
 
+        stage = "wait_for_phone_response"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise asyncio.TimeoutError
 
+        response_wait_started = time.monotonic()
+        logger.info(
+            "Webhook[%s] waiting for phone response; remaining=%.3fs",
+            trace_id, remaining,
+        )
         result = await asyncio.wait_for(future, timeout=remaining)
+        logger.info(
+            "Webhook[%s] phone response received after %.3fs; total=%.3fs",
+            trace_id, time.monotonic() - response_wait_started,
+            time.monotonic() - started,
+        )
+        stage = "validate_phone_response"
         status_code = int(result.get("status_code", 200))
         response_body = result.get("json_body")
 
@@ -178,17 +217,26 @@ async def yandex_webhook(request: Request):
                 status_code=200,
             )
 
+        logger.info("Webhook[%s] completed successfully in %.3fs", trace_id, time.monotonic() - started)
         return JSONResponse(content=response_body, status_code=200)
 
     except asyncio.TimeoutError:
         elapsed = time.monotonic() - started
-        logger.warning("Webhook budget exhausted after %.3fs", elapsed)
+        logger.warning(
+            "Webhook[%s] TIMEOUT stage=%s elapsed=%.3fs budget=%.3fs "
+            "tunnel_connected=%s request_id=%s",
+            trace_id, stage, elapsed, WEBHOOK_BUDGET_SECONDS,
+            active_tunnel is not None, request_id,
+        )
         return JSONResponse(
             yandex_fallback(body, "Ответ задерживается. Пожалуйста, повторите запрос."),
             status_code=200,
         )
     except Exception:
-        logger.exception("Could not forward webhook request to phone")
+        logger.exception(
+            "Webhook[%s] failed at stage=%s after %.3fs",
+            trace_id, stage, time.monotonic() - started,
+        )
         return JSONResponse(
             yandex_fallback(body, "Связь со смартфоном временно отсутствует. Попробуйте ещё раз."),
             status_code=200,
